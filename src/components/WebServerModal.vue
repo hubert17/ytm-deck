@@ -10,6 +10,7 @@ import {
   type TunnelMode,
   type TunnelProtocol,
 } from '@/stores/webServerStore.ts';
+import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { extractCloudflareTunnelToken } from '@/utils/tunnelToken.ts';
 import { useTransientKey } from '@/utils/useTransientFlag.ts';
 
@@ -76,8 +77,12 @@ const qrData = computed(() => {
 });
 
 async function copyValue(key: string, val: string) {
-  await navigator.clipboard.writeText(val);
-  triggerCopiedKey(key);
+  try {
+    await copyTextToClipboard(val);
+    triggerCopiedKey(key);
+  } catch (e) {
+    webStore.error = e instanceof Error ? e.message : String(e);
+  }
 }
 
 async function saveTunnel() {
@@ -152,11 +157,25 @@ async function toggleServer() {
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div v-if="webStore.status?.requirePasscode" class="text-xs">
-            Passcode:
+          <div
+            v-if="webStore.status?.requirePasscode && webStore.status.passcode"
+            class="flex flex-wrap items-center gap-2 text-xs"
+          >
+            <span class="text-[var(--muted-foreground)]">Passcode:</span>
             <code class="rounded bg-[var(--background)] px-2 py-0.5 font-mono font-bold select-text">
               {{ webStore.status.passcode }}
             </code>
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 px-2 text-xs"
+              aria-label="Copy passcode"
+              @click="copyValue('passcode', webStore.status.passcode)"
+            >
+              <Check v-if="copiedKey === 'passcode'" class="h-3.5 w-3.5 text-emerald-500" />
+              <Copy v-else class="h-3.5 w-3.5" />
+              {{ copiedKey === 'passcode' ? 'Copied!' : 'Copy' }}
+            </Button>
           </div>
           <Button
             :variant="webStore.status?.running ? 'danger' : 'primary'"
@@ -173,9 +192,9 @@ async function toggleServer() {
         <!-- Share URL + QR -->
         <div
           v-if="webStore.status?.running && shareUrl"
-          class="flex items-center justify-between gap-4 rounded-xl border border-[var(--border)] bg-[var(--background)] p-3"
+          class="flex flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 rounded-xl border border-[var(--border)] bg-[var(--background)] p-3"
         >
-          <div class="min-w-0 space-y-1">
+          <div class="w-full min-w-0 space-y-1">
             <div class="text-[11px] uppercase tracking-wider text-[var(--muted-foreground)]">
               Active URL
             </div>
@@ -183,7 +202,7 @@ async function toggleServer() {
             <Button variant="outline" size="sm" @click="copyValue('url', shareUrl)">
               <Check v-if="copiedKey === 'url'" class="h-3.5 w-3.5 text-emerald-500" />
               <Copy v-else class="h-3.5 w-3.5" />
-              Copy URL
+              {{ copiedKey === 'url' ? 'Copied!' : 'Copy URL' }}
             </Button>
           </div>
           <div v-if="qrData" class="shrink-0 rounded-lg bg-white p-1.5 border border-[var(--border)]">
@@ -263,7 +282,7 @@ async function toggleServer() {
         </label>
 
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <Button variant="outline" size="sm" :disabled="webStore.loading" @click="saveTunnel">
               Save Tunnel Config
             </Button>

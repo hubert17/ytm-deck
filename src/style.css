@@ -45,4 +45,33 @@
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
     -webkit-font-smoothing: antialiased;
   }
+  html,
+  body {
+    overflow-x: clip;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    touch-action: manipulation;
+  }
+  html.desktop-app body {
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: default;
+  }
+  html.desktop-app input,
+  html.desktop-app textarea,
+  html.desktop-app [contenteditable='true'],
+  html.desktop-app .select-text,
+  html.desktop-app .select-all {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  html.desktop-app input,
+  html.desktop-app textarea {
+    cursor: text;
+  }
 }

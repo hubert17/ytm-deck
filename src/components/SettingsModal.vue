@@ -14,6 +14,7 @@ import {
   pickDownloadFolder,
   type ToolBinaryStatus,
 } from '@/services/platform.ts';
+import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { useConfirmAction, useTransientFlag, useTransientKey } from '@/utils/useTransientFlag.ts';
 
 const props = defineProps<{
@@ -96,8 +97,12 @@ const redirectUris = computed(() => {
 });
 
 async function copyText(val: string) {
-  await navigator.clipboard.writeText(val);
-  triggerCopiedUri(val);
+  try {
+    await copyTextToClipboard(val);
+    triggerCopiedUri(val);
+  } catch (e) {
+    authStore.error = e instanceof Error ? e.message : String(e);
+  }
 }
 
 async function handleSaveSettings() {
@@ -227,7 +232,7 @@ async function handleSaveSettings() {
           v-if="authStore.error"
           class="flex items-start justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400"
         >
-          <span>{{ authStore.error }}</span>
+          <span class="min-w-0 break-words">{{ authStore.error }}</span>
           <button
             type="button"
             aria-label="Dismiss error"
@@ -241,9 +246,18 @@ async function handleSaveSettings() {
 
       <!-- Matcher, Cache & Quota Settings -->
       <div class="space-y-3">
-        <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
-          Matcher & Quota Preferences
-        </h3>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">
+            Matcher & Quota Preferences
+          </h3>
+          <span class="text-[11px] font-medium text-[var(--muted-foreground)]">
+            Quota:
+            <strong class="text-[var(--foreground)]">
+              {{ playlistStore.quota.usedUnits.toLocaleString() }} / {{ playlistStore.quota.dailyLimit.toLocaleString() }}
+            </strong>
+            units
+          </span>
+        </div>
 
         <label class="flex items-center gap-2 text-xs cursor-pointer">
           <input v-model="verifyByDefault" type="checkbox" class="h-4 w-4 accent-rose-600" />
@@ -304,7 +318,7 @@ async function handleSaveSettings() {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 font-semibold">
             <Wrench class="h-4 w-4 text-rose-500" />
-            Local OPUS Downloads &amp; Tools
+            Poordooytify Library &amp; Sync Tools
           </div>
           <Badge :tone="downloadStore.toolsStatus?.ready ? 'success' : 'warning'">
             {{ downloadStore.toolsStatus?.ready ? 'Tools Ready' : 'Tools Missing' }}
@@ -314,10 +328,10 @@ async function handleSaveSettings() {
         <div class="grid gap-3 sm:grid-cols-3">
           <div class="sm:col-span-2 space-y-1">
             <label class="text-xs text-[var(--muted-foreground)]">
-              Base Download Folder
+              Poordooytify Library Base Folder
               <span v-if="!isDesktopHostRef" class="text-[11px]">(Host-managed)</span>
             </label>
-            <div v-if="isDesktopHostRef" class="flex items-center gap-1.5">
+            <div v-if="isDesktopHostRef" class="flex flex-wrap items-center gap-1.5">
               <input
                 v-model="downloadBaseDir"
                 type="text"
@@ -365,7 +379,7 @@ async function handleSaveSettings() {
           <label class="text-xs text-[var(--muted-foreground)]">
             Optional YouTube Cookies File (<code class="font-mono">cookies.txt</code>)
           </label>
-          <div v-if="isDesktopHostRef" class="flex items-center gap-1.5">
+          <div v-if="isDesktopHostRef" class="flex flex-wrap items-center gap-1.5">
             <input
               v-model="downloadCookiesPath"
               type="text"
@@ -440,7 +454,7 @@ async function handleSaveSettings() {
                   Update: {{ tool.latestVersion }}
                 </Badge>
               </div>
-              <div v-if="tool.lastError" class="text-[11px] text-red-600 dark:text-red-400">
+              <div v-if="tool.lastError" class="text-[11px] text-red-600 dark:text-red-400 break-words">
                 {{ tool.lastError }}
               </div>
             </div>

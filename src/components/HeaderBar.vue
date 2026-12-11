@@ -65,21 +65,21 @@ const webBadgeDotClass = computed(() => {
 </script>
 
 <template>
-  <header class="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--card)]/90 backdrop-blur-md">
-    <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+  <header class="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--card)]/90 backdrop-blur-md pt-[env(safe-area-inset-top)]">
+    <div class="mx-auto flex max-w-6xl items-center justify-between gap-2 px-3 py-2.5 sm:px-4 md:flex-wrap md:gap-3 md:py-3">
       <!-- Brand + Primary Tabs -->
-      <div class="flex items-center gap-5">
-        <div class="flex items-center gap-2.5">
-          <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-rose-600 text-white shadow-sm">
-            <Disc3 class="h-5 w-5" />
+      <div class="flex items-center gap-3 md:gap-5 min-w-0">
+        <div class="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <div class="flex h-8 w-8 md:h-9 md:w-9 items-center justify-center rounded-xl bg-rose-600 text-white shadow-sm">
+            <Disc3 class="h-4 w-4 md:h-5 md:w-5" />
           </div>
           <div>
             <div class="text-sm font-bold tracking-tight">YTM-Deck</div>
-            <div class="text-[11px] text-[var(--muted-foreground)]">Studio Master Manager</div>
+            <div class="hidden sm:block text-[11px] text-[var(--muted-foreground)]">Studio Master Manager</div>
           </div>
         </div>
 
-        <nav class="flex items-center gap-1 rounded-xl bg-[var(--muted)] p-1">
+        <nav aria-label="Primary navigation" class="hidden md:flex items-center gap-1 rounded-xl bg-[var(--muted)] p-1">
           <button
             type="button"
             :class="[
@@ -117,7 +117,7 @@ const webBadgeDotClass = computed(() => {
             @click="emit('update:activeTab', 'downloads')"
           >
             <Download class="h-3.5 w-3.5" />
-            Downloads
+            Poordooytify
             <span
               v-if="downloadStore.activeBatchCount > 0"
               class="inline-flex items-center gap-1 rounded-full bg-rose-600 px-1.5 py-0.2 text-[10px] font-semibold text-white"
@@ -143,7 +143,7 @@ const webBadgeDotClass = computed(() => {
       </div>
 
       <!-- Status Pills & Controls -->
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
         <div
           class="hidden sm:flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--muted)] px-3 py-1 text-xs"
           :title="`YouTube Data API v3 daily quota (${playlistStore.quota.pacificDate}) — resets in ${quotaHoursLeft}`"
@@ -162,15 +162,15 @@ const webBadgeDotClass = computed(() => {
           @click="emit('openSettings')"
         >
           <Badge v-if="authStore.status.needsReconnect" tone="warning">
-            <AlertTriangle class="h-3 w-3" />
-            Reconnect Google
+            <AlertTriangle class="h-3 w-3 shrink-0" />
+            <span class="max-w-[115px] sm:max-w-[180px] truncate">Reconnect Google</span>
           </Badge>
           <Badge v-else-if="authStore.status.connected" tone="success">
-            <CheckCircle2 class="h-3 w-3" />
-            {{ authStore.status.channel?.title || 'Google Connected' }}
+            <CheckCircle2 class="h-3 w-3 shrink-0" />
+            <span class="max-w-[115px] sm:max-w-[180px] truncate">{{ authStore.status.channel?.title || 'Google Connected' }}</span>
           </Badge>
           <Badge v-else tone="neutral">
-            Connect Google
+            <span class="max-w-[115px] sm:max-w-[180px] truncate">Connect Google</span>
           </Badge>
         </button>
 
@@ -203,4 +203,73 @@ const webBadgeDotClass = computed(() => {
       </div>
     </div>
   </header>
+
+  <!-- Mobile Bottom Navigation -->
+  <nav
+    aria-label="Mobile navigation"
+    class="md:hidden fixed inset-x-0 bottom-0 z-40 border-t border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
+  >
+    <div class="grid grid-cols-4 px-1 py-1">
+      <button
+        type="button"
+        :class="[
+          'min-h-[52px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition-colors cursor-pointer',
+          activeTab === 'generator'
+            ? 'text-[var(--primary)] bg-[var(--primary)]/10'
+            : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+        ]"
+        @click="emit('update:activeTab', 'generator')"
+      >
+        <PlusSquare class="h-4 w-4" />
+        <span>Generator</span>
+      </button>
+      <button
+        type="button"
+        :class="[
+          'min-h-[52px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition-colors cursor-pointer',
+          activeTab === 'playlists'
+            ? 'text-[var(--primary)] bg-[var(--primary)]/10'
+            : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+        ]"
+        @click="emit('update:activeTab', 'playlists')"
+      >
+        <ListMusic class="h-4 w-4" />
+        <span>Playlists</span>
+      </button>
+      <button
+        type="button"
+        :class="[
+          'relative min-h-[52px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition-colors cursor-pointer',
+          activeTab === 'downloads'
+            ? 'text-[var(--primary)] bg-[var(--primary)]/10'
+            : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+        ]"
+        @click="emit('update:activeTab', 'downloads')"
+      >
+        <div class="relative">
+          <Download class="h-4 w-4" />
+          <span
+            v-if="downloadStore.activeBatchCount > 0"
+            class="absolute -right-2.5 -top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-600 px-1 text-[9px] font-semibold text-white"
+          >
+            {{ downloadStore.activeBatchCount }}
+          </span>
+        </div>
+        <span class="max-w-full truncate">Poordooytify</span>
+      </button>
+      <button
+        type="button"
+        :class="[
+          'min-h-[52px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition-colors cursor-pointer',
+          activeTab === 'history'
+            ? 'text-[var(--primary)] bg-[var(--primary)]/10'
+            : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+        ]"
+        @click="emit('update:activeTab', 'history')"
+      >
+        <History class="h-4 w-4" />
+        <span>History</span>
+      </button>
+    </div>
+  </nav>
 </template>

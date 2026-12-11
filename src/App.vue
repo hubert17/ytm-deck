@@ -8,7 +8,7 @@ import HistoryView from '@/components/HistoryView.vue';
 import SettingsModal from '@/components/SettingsModal.vue';
 import WebAuthGate from '@/components/WebAuthGate.vue';
 import WebServerModal from '@/components/WebServerModal.vue';
-import { initPlatformRuntime, platformModeRef } from '@/services/platform.ts';
+import { initPlatformRuntime, isDesktopHostRef, platformModeRef } from '@/services/platform.ts';
 import { webAuthenticated, webAuthRequired } from '@/services/webBackend.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
 import { useDownloadStore } from '@/stores/downloadStore.ts';
@@ -80,6 +80,16 @@ async function initAppData() {
   ]);
 }
 
+watch(
+  isDesktopHostRef,
+  (isDesktop) => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('desktop-app', isDesktop);
+    }
+  },
+  { immediate: true }
+);
+
 watch(showAuthGate, (locked) => {
   if (!locked) {
     void initAppData();
@@ -94,17 +104,36 @@ function handleSystemThemeChange() {
   }
 }
 
+function handleDesktopContextMenu(e: MouseEvent) {
+  if (!isDesktopHostRef.value) return;
+  const target = e.target instanceof Element ? e.target : null;
+  if (
+    target?.closest(
+      'input, textarea, [contenteditable="true"], .select-text, .select-all'
+    )
+  ) {
+    return;
+  }
+  e.preventDefault();
+}
+
 onMounted(async () => {
   applyTheme(themePref.value);
-  if (typeof window !== 'undefined' && window.matchMedia) {
-    mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-    mediaQuery.addEventListener('change', handleSystemThemeChange);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('contextmenu', handleDesktopContextMenu);
+    if (window.matchMedia) {
+      mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+      mediaQuery.addEventListener('change', handleSystemThemeChange);
+    }
   }
   await initPlatformRuntime();
   await initAppData();
 });
 
 onUnmounted(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('contextmenu', handleDesktopContextMenu);
+  }
   mediaQuery?.removeEventListener('change', handleSystemThemeChange);
   mediaQuery = null;
 });
@@ -113,7 +142,7 @@ onUnmounted(() => {
 <template>
   <WebAuthGate v-if="showAuthGate" />
 
-  <div v-else class="min-h-screen bg-[var(--background)] text-[var(--foreground)] flex flex-col">
+  <div v-else class="min-h-dvh bg-[var(--background)] text-[var(--foreground)] flex flex-col">
     <HeaderBar
       v-model:active-tab="activeTab"
       :theme-pref="themePref"
@@ -122,7 +151,7 @@ onUnmounted(() => {
       @cycle-theme="cycleTheme"
     />
 
-    <main class="mx-auto w-full max-w-6xl flex-1 px-4 py-6">
+    <main class="mx-auto w-full max-w-6xl flex-1 px-3 py-4 pb-24 sm:px-4 sm:py-6 md:pb-6">
       <GeneratorView
         v-if="activeTab === 'generator'"
         @navigate-downloads="activeTab = 'downloads'"

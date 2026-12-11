@@ -41,7 +41,7 @@ async function downloadPlaylistOpus(pl: YouTubePlaylistSummary) {
 </script>
 
 <template>
-  <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-xs space-y-4">
+  <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h2 class="text-base font-semibold">My YouTube Music Playlists</h2>
@@ -122,7 +122,7 @@ async function downloadPlaylistOpus(pl: YouTubePlaylistSummary) {
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+        <div class="flex flex-wrap items-center gap-2 pt-1 sm:justify-end">
           <Button variant="ghost" size="sm" @click="openExternalUrl(pl.url)">
             <ExternalLink class="h-3.5 w-3.5" />
             Open
@@ -135,7 +135,7 @@ async function downloadPlaylistOpus(pl: YouTubePlaylistSummary) {
           >
             <Loader2 v-if="downloadStore.startingPlaylistId === pl.id" class="h-3.5 w-3.5 animate-spin" />
             <Download v-else class="h-3.5 w-3.5" />
-            Download OPUS
+            Publish to Poordooytify
           </Button>
           <Button variant="secondary" size="sm" @click="appendToPlaylist(pl)">
             <Plus class="h-3.5 w-3.5" />

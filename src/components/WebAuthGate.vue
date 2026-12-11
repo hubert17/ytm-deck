@@ -30,9 +30,9 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="flex min-h-screen items-center justify-center bg-[var(--background)] px-4">
+  <div class="flex min-h-dvh items-center justify-center bg-[var(--background)] px-4 py-6">
     <form
-      class="w-full max-w-sm rounded-2xl border border-[var(--border)] bg-[var(--card)] p-6 shadow-xl space-y-5"
+      class="w-full max-w-sm rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5 sm:p-6 shadow-xl space-y-5"
       @submit.prevent="handleSubmit"
     >
       <div class="flex items-center gap-3">
@@ -55,7 +55,7 @@ async function handleSubmit() {
             autocomplete="off"
             spellcheck="false"
             placeholder="XXXX-XXXX"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] py-2.5 pl-9 pr-3 font-mono text-sm tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] py-2.5 pl-9 pr-3 font-mono text-base sm:text-sm tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             @input="handleInput"
           />
         </div>

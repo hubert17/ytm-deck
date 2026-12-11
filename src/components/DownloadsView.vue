@@ -139,7 +139,7 @@ function batchStatusLabel(status: DownloadBatchStatus): string {
     case 'preparingTools':
       return 'Preparing Tools...';
     case 'running':
-      return 'Downloading OPUS';
+      return 'Syncing to Poordooytify';
     case 'completed':
       return 'Completed';
     case 'completedWithErrors':
@@ -219,12 +219,12 @@ async function openFolder(path: string) {
 
 <template>
   <div class="space-y-5">
-    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-xs space-y-4">
+    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 class="text-base font-semibold">Offline OPUS Downloads &amp; M3U8 Playlists</h2>
+          <h2 class="text-base font-semibold">Poordooytify Library Sync</h2>
           <p class="text-xs text-[var(--muted-foreground)]">
-            Best-quality native OPUS audio with embedded metadata, square cover art, and relative-path <code class="font-mono">.m3u8</code> playlists.
+            Publishes studio-master OPUS audio with embedded metadata, square cover art, and relative-path <code class="font-mono">.m3u8</code> playlists to your Poordooytify library.
           </p>
         </div>
 
@@ -313,9 +313,9 @@ async function openFolder(path: string) {
       >
         <FileAudio class="mx-auto h-8 w-8 text-[var(--muted-foreground)]" />
         <div class="space-y-1">
-          <div class="text-sm font-medium">No OPUS downloads yet</div>
+          <div class="text-sm font-medium">Nothing published to Poordooytify yet</div>
           <p class="text-xs text-[var(--muted-foreground)]">
-            Resolve songs in Generator (no Google sign-in needed!) and click <strong>Download OPUS</strong>, or download any playlist from <strong>My Playlists</strong>.
+            Resolve songs in Generator (no Google sign-in needed!) and click <strong>Publish to Poordooytify</strong>, or publish any playlist from <strong>My Playlists</strong>.
           </p>
         </div>
         <Button variant="outline" size="sm" @click="emit('navigateGenerator')">
@@ -328,7 +328,7 @@ async function openFolder(path: string) {
         <div
           v-for="batch in downloadStore.batches"
           :key="batch.id"
-          class="rounded-xl border border-[var(--border)] bg-[var(--background)] p-4 space-y-3"
+          class="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 sm:p-4 space-y-3"
         >
           <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div class="min-w-0 space-y-1.5">
@@ -348,7 +348,7 @@ async function openFolder(path: string) {
                   {{ batchStatusLabel(batch.status) }}
                 </Badge>
                 <Badge v-if="activeTrackCount(batch) > 0" tone="accent">
-                  {{ activeTrackCount(batch) }} downloading now
+                  {{ activeTrackCount(batch) }} syncing now
                 </Badge>
                 <Badge tone="neutral">
                   {{ batch.completedCount }} new · {{ batch.skippedCount }} skipped
@@ -358,8 +358,8 @@ async function openFolder(path: string) {
                   / {{ batch.totalTracks }}
                 </Badge>
                 <Badge v-if="batch.m3u8Path" tone="success">
-                  <ListMusic class="h-3 w-3" />
-                  {{ m3u8Filename(batch.m3u8Path) }}
+                  <ListMusic class="h-3 w-3 shrink-0" />
+                  <span class="max-w-[200px] sm:max-w-none truncate">{{ m3u8Filename(batch.m3u8Path) }}</span>
                 </Badge>
               </div>
               <div class="text-[11px] font-mono text-[var(--muted-foreground)] truncate" :title="batch.targetDir">
@@ -449,14 +449,14 @@ async function openFolder(path: string) {
                     v-if="tr.status === 'downloading' || tr.status === 'postProcessing'"
                     :value="tr.status === 'postProcessing' ? 100 : tr.percent"
                     :max="100"
-                    class="max-w-xs"
+                    class="w-full sm:max-w-xs"
                   />
-                  <div v-if="tr.error" class="text-[11px] text-red-600 dark:text-red-400">
+                  <div v-if="tr.error" class="text-[11px] text-red-600 dark:text-red-400 break-words">
                     {{ tr.error }}
                   </div>
                 </div>
 
-                <div class="flex items-center gap-2 shrink-0">
+                <div class="flex flex-wrap items-center justify-between gap-2 sm:justify-end sm:shrink-0">
                   <span
                     v-if="tr.status === 'downloading'"
                     class="font-mono text-[11px] text-[var(--muted-foreground)]"

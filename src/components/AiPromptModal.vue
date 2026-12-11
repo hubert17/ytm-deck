@@ -96,8 +96,8 @@ async function handleCopy() {
         {{ copyError }}
       </div>
 
-      <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-        <div class="flex flex-wrap items-center gap-2">
+      <div class="flex flex-col-reverse gap-2 pt-1 sm:flex-row sm:items-center sm:justify-between">
+        <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
           <Button
             v-for="target in AI_CHAT_TARGETS"
             :key="target.id"
@@ -110,7 +110,7 @@ async function handleCopy() {
           </Button>
         </div>
 
-        <Button variant="primary" size="sm" @click="handleCopy">
+        <Button variant="primary" size="sm" class="w-full sm:w-auto" @click="handleCopy">
           <Check v-if="copied" class="h-3.5 w-3.5" />
           <Copy v-else class="h-3.5 w-3.5" />
           {{ copied ? 'Copied!' : 'Copy Prompt' }}

@@ -22,6 +22,7 @@ import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
 import { useDownloadStore } from '@/stores/downloadStore.ts';
 import { isDesktopHostRef, openExternalUrl, revealDownloadFolder, type ResolvedTrackRow } from '@/services/platform.ts';
+import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { estimatePublishQuota, formatDuration } from '@/utils/parserPreview.ts';
 import { useTransientFlag } from '@/utils/useTransientFlag.ts';
 
@@ -104,8 +105,12 @@ async function submitRetry(row: ResolvedTrackRow) {
 async function copySkippedList() {
   const text = gen.skippedRows.map((r) => r.raw).join('\n');
   if (!text) return;
-  await navigator.clipboard.writeText(text);
-  triggerCopiedSkipped();
+  try {
+    await copyTextToClipboard(text);
+    triggerCopiedSkipped();
+  } catch (e) {
+    gen.actionError = e instanceof Error ? e.message : String(e);
+  }
 }
 
 const activeDownloadBatch = computed(() => {
@@ -133,7 +138,7 @@ async function openDownloadedFolder(path: string) {
 <template>
   <section
     v-if="gen.resolving || gen.resolvedRows.length > 0"
-    class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-xs space-y-4"
+    class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4"
   >
     <!-- Header & Progress -->
     <div class="flex flex-wrap items-center justify-between gap-3">
@@ -171,13 +176,13 @@ async function openDownloadedFolder(path: string) {
 
     <!-- Filter Chips & Bulk Selection -->
     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
-      <div class="flex flex-wrap items-center gap-1.5">
+      <div class="flex w-full sm:w-auto items-center gap-1.5 overflow-x-auto pb-0.5">
         <button
           v-for="tab in filterTabs"
           :key="tab.key"
           type="button"
           :class="[
-            'rounded-lg px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 cursor-pointer',
+            'whitespace-nowrap shrink-0 rounded-lg px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 cursor-pointer',
             filterTab === tab.key
               ? 'bg-[var(--primary)] text-white'
               : 'bg-[var(--muted)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
@@ -296,7 +301,7 @@ async function openDownloadedFolder(path: string) {
                 v-model="editText"
                 type="text"
                 aria-label="Edit track line"
-                class="w-72 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+                class="w-full min-w-0 flex-1 sm:w-72 sm:flex-none rounded-lg border border-[var(--input)] bg-[var(--background)] px-2.5 py-1 text-sm sm:text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
                 placeholder="Artist - Title"
                 @keyup.enter="submitRetry(row)"
                 @keyup.escape="editingLine = null"
@@ -315,12 +320,12 @@ async function openDownloadedFolder(path: string) {
         </div>
 
         <!-- Right-hand actions -->
-        <div class="flex items-center gap-2 shrink-0 pl-7 sm:pl-0">
+        <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:shrink-0 pl-0">
           <select
             v-if="row.selected && row.alternatives.length > 0"
             :value="row.selected.videoId"
             aria-label="Select alternative match"
-            class="max-w-52 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="w-full sm:w-auto sm:max-w-52 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-sm sm:text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             @change="gen.swapCandidate(row.lineNumber, ($event.target as HTMLSelectElement).value)"
           >
             <option :value="row.selected.videoId">
@@ -350,7 +355,7 @@ async function openDownloadedFolder(path: string) {
     <!-- Publish Bar -->
     <div
       v-if="!gen.resolving && gen.resolvedRows.length > 0"
-      class="sticky bottom-3 z-20 flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-md p-4 shadow-md sm:flex-row sm:items-center sm:justify-between"
+      class="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-3 z-20 flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-md p-3.5 sm:p-4 shadow-md sm:flex-row sm:items-center sm:justify-between"
     >
       <div class="space-y-1 text-xs">
         <div>
@@ -363,24 +368,26 @@ async function openDownloadedFolder(path: string) {
           Warning: Exceeds remaining daily quota ({{ playlistStore.quota.remainingUnits.toLocaleString() }} units). Remaining tracks will be saved in History for resume.
         </div>
         <div v-if="!authStore.status.connected" class="text-[var(--muted-foreground)]">
-          Google account disconnected — you can still <strong>Download OPUS</strong> locally with 0 quota.
+          Google account disconnected — you can still <strong>Publish to Poordooytify</strong> locally with 0 quota.
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="grid grid-cols-1 gap-2 sm:flex sm:flex-wrap sm:items-center">
         <Button
           variant="outline"
           size="lg"
+          class="w-full sm:w-auto"
           :disabled="gen.startingDownload || gen.rowCounts.includedMatched === 0"
           @click="handleDownloadOpus"
         >
           <Loader2 v-if="gen.startingDownload" class="h-4 w-4 animate-spin" />
           <Download v-else class="h-4 w-4" />
-          Download OPUS ({{ gen.rowCounts.includedMatched }})
+          Publish to Poordooytify ({{ gen.rowCounts.includedMatched }})
         </Button>
 
         <Button
           size="lg"
+          class="w-full sm:w-auto"
           :disabled="gen.publishing || gen.rowCounts.includedMatched === 0 || !authStore.status.connected"
           @click="gen.publishNow"
         >
@@ -399,11 +406,12 @@ async function openDownloadedFolder(path: string) {
           v-if="authStore.status.connected"
           variant="secondary"
           size="lg"
+          class="w-full sm:w-auto"
           :disabled="gen.publishing || gen.startingDownload || gen.rowCounts.includedMatched === 0"
           @click="handlePublishAndDownload"
         >
           <Download class="h-4 w-4" />
-          Publish &amp; Download
+          Publish to Both
         </Button>
       </div>
     </div>
@@ -425,7 +433,7 @@ async function openDownloadedFolder(path: string) {
     >
       <div class="min-w-0 flex-1 space-y-1.5">
         <div class="flex flex-wrap items-center gap-2 text-xs">
-          <span class="font-semibold">OPUS Download: {{ activeDownloadBatch.playlistName }}</span>
+          <span class="font-semibold">Poordooytify Sync: {{ activeDownloadBatch.playlistName }}</span>
           <Badge tone="neutral">
             {{ activeDownloadBatch.completedCount + activeDownloadBatch.skippedCount }} /
             {{ activeDownloadBatch.totalTracks }} ready
@@ -441,7 +449,7 @@ async function openDownloadedFolder(path: string) {
         />
       </div>
 
-      <div class="flex items-center gap-2 shrink-0">
+      <div class="flex flex-wrap items-center gap-2 shrink-0">
         <Button
           v-if="isDesktopHostRef && activeDownloadBatch.status !== 'preparingTools'"
           variant="outline"
@@ -452,7 +460,7 @@ async function openDownloadedFolder(path: string) {
           Open Folder
         </Button>
         <Button variant="secondary" size="sm" @click="emit('navigateDownloads')">
-          View in Downloads
+          View in Poordooytify
         </Button>
       </div>
     </div>
@@ -478,7 +486,7 @@ async function openDownloadedFolder(path: string) {
       <div class="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" :disabled="gen.startingDownload" @click="handleDownloadOpus">
           <Download class="h-3.5 w-3.5" />
-          Download OPUS
+          Publish to Poordooytify
         </Button>
         <Button variant="primary" size="sm" @click="openExternalUrl(gen.publishResult.playlistUrl)">
           <ExternalLink class="h-3.5 w-3.5" />

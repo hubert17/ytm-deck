@@ -16,6 +16,7 @@ import Badge from '@/components/ui/Badge.vue';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { openExternalUrl, type DraftPlaylist, type RunHistoryEntry } from '@/services/platform.ts';
+import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { useConfirmAction, useTransientKey } from '@/utils/useTransientFlag.ts';
 
 const emit = defineEmits<{
@@ -51,8 +52,15 @@ function loadDraftIntoGenerator(draft: DraftPlaylist) {
 
 async function copySkipped(entry: RunHistoryEntry) {
   if (entry.skippedLines.length === 0) return;
-  await navigator.clipboard.writeText(entry.skippedLines.join('\n'));
-  triggerCopiedRun(entry.id);
+  try {
+    await copyTextToClipboard(entry.skippedLines.join('\n'));
+    triggerCopiedRun(entry.id);
+  } catch (e) {
+    resumeFeedback.value = {
+      tone: 'error',
+      text: e instanceof Error ? e.message : String(e),
+    };
+  }
 }
 
 async function handleResume(entry: RunHistoryEntry) {
@@ -75,7 +83,7 @@ async function handleResume(entry: RunHistoryEntry) {
 <template>
   <div class="space-y-6">
     <!-- Saved Drafts -->
-    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-xs space-y-4">
+    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4">
       <div>
         <h2 class="text-base font-semibold">Saved Drafts</h2>
         <p class="text-xs text-[var(--muted-foreground)]">
@@ -94,11 +102,11 @@ async function handleResume(entry: RunHistoryEntry) {
         <div
           v-for="{ draft, updatedLabel, lineCount } in draftRows"
           :key="draft.id"
-          class="flex flex-wrap items-center justify-between gap-3 py-3"
+          class="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between"
         >
-          <div class="space-y-1 min-w-0">
-            <div class="flex items-center gap-2">
-              <Bookmark class="h-4 w-4 text-rose-500" />
+          <div class="space-y-1 min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <Bookmark class="h-4 w-4 shrink-0 text-rose-500" />
               <span class="font-medium text-sm truncate">{{ draft.name || 'Untitled Draft' }}</span>
               <Badge tone="neutral">{{ draft.privacy }}</Badge>
               <Badge v-if="draft.appendPlaylistId" tone="accent">Append</Badge>
@@ -108,7 +116,7 @@ async function handleResume(entry: RunHistoryEntry) {
             </div>
           </div>
 
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
             <Button variant="secondary" size="sm" @click="loadDraftIntoGenerator(draft)">
               <FolderOpen class="h-3.5 w-3.5" />
               Open in Generator
@@ -128,7 +136,7 @@ async function handleResume(entry: RunHistoryEntry) {
     </section>
 
     <!-- Run History -->
-    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-xs space-y-4">
+    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4">
       <div>
         <h2 class="text-base font-semibold">Generation Run History</h2>
         <p class="text-xs text-[var(--muted-foreground)]">
@@ -178,7 +186,7 @@ async function handleResume(entry: RunHistoryEntry) {
               <Badge tone="neutral">{{ entry.mode }}</Badge>
               <Badge tone="neutral">{{ entry.privacy }}</Badge>
             </div>
-            <div class="text-xs text-[var(--muted-foreground)]">
+            <div class="text-xs text-[var(--muted-foreground)] break-words">
               {{ createdLabel }} · Added
               <span class="font-medium text-[var(--foreground)]">{{ entry.addedCount }}</span> ·
               Duplicates skipped: {{ entry.duplicateSkippedCount }} ·

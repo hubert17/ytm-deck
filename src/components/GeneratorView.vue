@@ -135,14 +135,14 @@ async function handleCopyAiPrompt() {
 
 <template>
   <div class="space-y-6">
-    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-xs space-y-5">
+    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4 sm:space-y-5">
       <!-- Target Mode Switch -->
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="inline-flex rounded-xl bg-[var(--muted)] p-1">
+        <div class="flex w-full sm:w-auto sm:inline-flex rounded-xl bg-[var(--muted)] p-1">
           <button
             type="button"
             :class="[
-              'rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors',
+              'flex-1 sm:flex-none text-center rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors',
               gen.mode === 'new'
                 ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs'
                 : 'text-[var(--muted-foreground)]',
@@ -154,7 +154,7 @@ async function handleCopyAiPrompt() {
           <button
             type="button"
             :class="[
-              'rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors',
+              'flex-1 sm:flex-none text-center rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors',
               gen.mode === 'append'
                 ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs'
                 : 'text-[var(--muted-foreground)]',
@@ -170,7 +170,7 @@ async function handleCopyAiPrompt() {
           </button>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex w-full sm:w-auto items-center justify-end gap-2">
           <Button variant="outline" size="sm" :disabled="!gen.rawLines.trim()" @click="handleSaveDraft">
             <Check v-if="draftSavedFeedback" class="h-3.5 w-3.5 text-emerald-500" />
             <BookmarkPlus v-else class="h-3.5 w-3.5" />
@@ -196,7 +196,7 @@ async function handleCopyAiPrompt() {
             :value="gen.playlistName"
             type="text"
             placeholder="Late Night Studio Mix"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             @input="handlePlaylistNameInput"
           />
         </div>
@@ -204,7 +204,7 @@ async function handleCopyAiPrompt() {
           <label class="text-xs font-medium text-[var(--muted-foreground)]">Visibility</label>
           <select
             v-model="gen.privacy"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
           >
             <option value="public">Public (Default)</option>
             <option value="unlisted">Unlisted</option>
@@ -217,7 +217,7 @@ async function handleCopyAiPrompt() {
             v-model="gen.playlistDescription"
             type="text"
             placeholder="Official studio masters curated with YTM-Deck"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
           />
         </div>
       </div>
@@ -229,7 +229,7 @@ async function handleCopyAiPrompt() {
         <div class="flex gap-2">
           <select
             :value="gen.appendPlaylistId ?? ''"
-            class="flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             @change="handlePlaylistSelect"
           >
             <option value="" disabled>Select one of your YouTube playlists...</option>
@@ -252,7 +252,7 @@ async function handleCopyAiPrompt() {
       <div class="space-y-1.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <label class="text-xs font-medium text-[var(--muted-foreground)]">
-            OPUS Download Folder (stores <code class="font-mono">.opus</code> audio + relative <code class="font-mono">.m3u8</code>)
+            Poordooytify Library Folder (stores <code class="font-mono">.opus</code> audio + relative <code class="font-mono">.m3u8</code>)
           </label>
           <span
             v-if="!isDesktopHostRef"
@@ -337,13 +337,13 @@ async function handleCopyAiPrompt() {
         <textarea
           v-model="gen.rawLines"
           rows="9"
-          class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] p-3.5 font-mono text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+          class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] p-3.5 font-mono text-sm sm:text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-rose-500/50"
           placeholder="Daft Punk - Instant Crush&#10;Radiohead - Weird Fishes/Arpeggi&#10;Fleetwood Mac - Dreams&#10;Blink-182 - All the Small Things"
           @keydown.ctrl.enter.prevent="handleEditorShortcut"
           @keydown.meta.enter.prevent="handleEditorShortcut"
         />
         <p class="text-[11px] text-[var(--muted-foreground)]">
-          Tip: Press <kbd class="rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px]">Ctrl+Enter</kbd> to resolve. Add <code class="font-mono">(Live)</code> or <code class="font-mono">(Acoustic)</code> only when you want non-studio versions.
+          Tip: <span class="hidden sm:inline">Press <kbd class="rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px]">Ctrl+Enter</kbd> to resolve. </span>Add <code class="font-mono">(Live)</code> or <code class="font-mono">(Acoustic)</code> only when you want non-studio versions.
         </p>
       </div>
 
@@ -364,6 +364,7 @@ async function handleCopyAiPrompt() {
 
         <Button
           size="lg"
+          class="w-full sm:w-auto"
           :disabled="gen.resolving || !gen.rawLines.trim()"
           @click="gen.startResolve"
         >
