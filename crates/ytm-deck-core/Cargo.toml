@@ -1,0 +1,22 @@
+[package]
+name = "ytm-deck-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core song parsing, InnerTube ATV matching, YouTube Data API v3, quota tracking, and atomic JSON storage for YTM-Deck"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+hex.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true

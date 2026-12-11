@@ -1,0 +1,307 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue';
+import { encode as encodeQr } from 'uqr';
+import { Check, Copy, Download, Globe, Play, Square } from '@lucide/vue';
+import Dialog from '@/components/ui/Dialog.vue';
+import Button from '@/components/ui/Button.vue';
+import Badge from '@/components/ui/Badge.vue';
+import {
+  useWebServerStore,
+  type TunnelMode,
+  type TunnelProtocol,
+} from '@/stores/webServerStore.ts';
+import { extractCloudflareTunnelToken } from '@/utils/tunnelToken.ts';
+
+const props = defineProps<{
+  open: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: 'update:open', value: boolean): void;
+}>();
+
+const webStore = useWebServerStore();
+
+const port = ref(48220);
+const bindMode = ref<'localhost' | 'lan'>('localhost');
+const requirePasscode = ref(true);
+const tunnelMode = ref<TunnelMode>('external');
+const tunnelProtocol = ref<TunnelProtocol>('auto');
+const autoStartTunnel = ref(true);
+const publicTunnelUrl = ref('');
+const tunnelTokenInput = ref('');
+const copiedKey = ref<string | null>(null);
+
+watch(
+  () => props.open,
+  async (isOpen) => {
+    if (isOpen) {
+      await webStore.refresh();
+      if (webStore.status) {
+        port.value = webStore.status.port;
+        bindMode.value = webStore.status.bindMode === 'lan' ? 'lan' : 'localhost';
+        requirePasscode.value = webStore.status.requirePasscode;
+      }
+      tunnelMode.value = webStore.tunnelConfig.mode;
+      tunnelProtocol.value = webStore.tunnelConfig.protocol;
+      autoStartTunnel.value = webStore.tunnelConfig.autoStartTunnel;
+      publicTunnelUrl.value = webStore.tunnelConfig.publicTunnelUrl;
+    }
+  }
+);
+
+const shareUrl = computed(() => {
+  const st = webStore.status;
+  if (!st?.running) return '';
+  return st.effectiveTunnelUrl || st.lanUrl || st.localUrl || '';
+});
+
+const qrData = computed(() => {
+  if (!shareUrl.value) return null;
+  try {
+    const encoded = encodeQr(shareUrl.value, { border: 1, ecc: 'M' });
+    const parts: string[] = [];
+    for (let y = 0; y < encoded.size; y += 1) {
+      for (let x = 0; x < encoded.size; x += 1) {
+        if (encoded.data[y]?.[x]) {
+          parts.push(`M${x},${y}h1v1h-1z`);
+        }
+      }
+    }
+    return { size: encoded.size, path: parts.join('') };
+  } catch {
+    return null;
+  }
+});
+
+async function copyValue(key: string, val: string) {
+  await navigator.clipboard.writeText(val);
+  copiedKey.value = key;
+  setTimeout(() => {
+    copiedKey.value = null;
+  }, 1500);
+}
+
+async function saveTunnel() {
+  let tokenToSave: string | null = null;
+  if (tunnelTokenInput.value.trim()) {
+    const extracted = extractCloudflareTunnelToken(tunnelTokenInput.value);
+    tokenToSave = extracted ? extracted.token : tunnelTokenInput.value.trim();
+  }
+  await webStore.updateTunnelConfig({
+    mode: tunnelMode.value,
+    protocol: tunnelProtocol.value,
+    autoStartTunnel: autoStartTunnel.value,
+    publicTunnelUrl: publicTunnelUrl.value.trim(),
+    tunnelToken: tokenToSave,
+  });
+  tunnelTokenInput.value = '';
+}
+
+async function toggleServer() {
+  if (webStore.status?.running) {
+    await webStore.stopServer();
+  } else {
+    await webStore.startServer({
+      port: Number(port.value) || 48220,
+      bindMode: bindMode.value,
+      requirePasscode: requirePasscode.value,
+    });
+  }
+}
+</script>
+
+<template>
+  <Dialog :open="open" title="Web Host & Cloudflare Tunnel" @update:open="emit('update:open', $event)">
+    <div class="space-y-5 text-sm">
+      <!-- Web Server Controls -->
+      <div class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 font-semibold">
+            <Globe class="h-4 w-4 text-rose-500" />
+            Embedded Axum Server
+          </div>
+          <Badge :tone="webStore.status?.running ? 'success' : 'neutral'">
+            {{ webStore.status?.running ? `Running on :${webStore.status.port}` : 'Stopped' }}
+          </Badge>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-3">
+          <div class="space-y-1">
+            <label class="text-xs text-[var(--muted-foreground)]">Port</label>
+            <input
+              v-model.number="port"
+              type="number"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+            />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs text-[var(--muted-foreground)]">Bind Mode</label>
+            <select
+              v-model="bindMode"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+            >
+              <option value="localhost">Localhost only (127.0.0.1)</option>
+              <option value="lan">LAN (0.0.0.0)</option>
+            </select>
+          </div>
+          <div class="flex items-end pb-1">
+            <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+              <input v-model="requirePasscode" type="checkbox" class="h-4 w-4 accent-rose-600" />
+              <span>Require Passcode</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div v-if="webStore.status?.requirePasscode" class="text-xs">
+            Passcode:
+            <code class="rounded bg-[var(--background)] px-2 py-0.5 font-mono font-bold select-text">
+              {{ webStore.status.passcode }}
+            </code>
+          </div>
+          <Button
+            :variant="webStore.status?.running ? 'danger' : 'primary'"
+            size="sm"
+            :disabled="webStore.loading"
+            @click="toggleServer"
+          >
+            <Square v-if="webStore.status?.running" class="h-3.5 w-3.5" />
+            <Play v-else class="h-3.5 w-3.5" />
+            {{ webStore.status?.running ? 'Stop Web Host' : 'Start Web Host' }}
+          </Button>
+        </div>
+
+        <!-- Share URL + QR -->
+        <div
+          v-if="webStore.status?.running && shareUrl"
+          class="flex items-center justify-between gap-4 rounded-xl border border-[var(--border)] bg-[var(--background)] p-3"
+        >
+          <div class="min-w-0 space-y-1">
+            <div class="text-[11px] uppercase tracking-wider text-[var(--muted-foreground)]">
+              Active URL
+            </div>
+            <div class="font-mono text-xs truncate select-text">{{ shareUrl }}</div>
+            <Button variant="outline" size="sm" @click="copyValue('url', shareUrl)">
+              <Check v-if="copiedKey === 'url'" class="h-3.5 w-3.5 text-emerald-500" />
+              <Copy v-else class="h-3.5 w-3.5" />
+              Copy URL
+            </Button>
+          </div>
+          <div v-if="qrData" class="shrink-0 rounded-lg bg-white p-1.5 border border-[var(--border)]">
+            <svg :viewBox="`0 0 ${qrData.size} ${qrData.size}`" class="h-20 w-20 text-slate-900">
+              <rect width="100%" height="100%" fill="white" />
+              <path :d="qrData.path" fill="currentColor" />
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <!-- Cloudflare Tunnel Sidecar -->
+      <div class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-semibold">Cloudflare Tunnel (`cloudflared`)</div>
+          <Badge :tone="webStore.status?.tunnel.status === 'connected' ? 'success' : 'neutral'">
+            {{ webStore.status?.tunnel.status || 'disabled' }}
+          </Badge>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div class="space-y-1">
+            <label class="text-xs text-[var(--muted-foreground)]">Tunnel Mode</label>
+            <select
+              v-model="tunnelMode"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+            >
+              <option value="external">External / Disabled</option>
+              <option value="quickTunnel">Quick Tunnel (*.trycloudflare.com)</option>
+              <option value="managedToken">Built-in Token Tunnel</option>
+            </select>
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs text-[var(--muted-foreground)]">Protocol</label>
+            <select
+              v-model="tunnelProtocol"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+            >
+              <option value="auto">Auto</option>
+              <option value="quic">QUIC</option>
+              <option value="http2">HTTP/2</option>
+            </select>
+          </div>
+        </div>
+
+        <div v-if="tunnelMode === 'managedToken'" class="grid gap-3 sm:grid-cols-2">
+          <div class="space-y-1">
+            <label class="text-xs text-[var(--muted-foreground)]">
+              Tunnel Token
+              <span v-if="webStore.hasTunnelToken" class="text-emerald-600 dark:text-emerald-400">
+                (Saved)
+              </span>
+            </label>
+            <input
+              v-model="tunnelTokenInput"
+              type="password"
+              placeholder="Paste token or cloudflared service command"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+            />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs text-[var(--muted-foreground)]">Public Hostname (Optional)</label>
+            <input
+              v-model="publicTunnelUrl"
+              type="url"
+              placeholder="https://ytm.example.com"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+            />
+          </div>
+        </div>
+
+        <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
+          <input v-model="autoStartTunnel" type="checkbox" class="h-4 w-4 accent-rose-600" />
+          <span>Auto-start tunnel when Web Host starts</span>
+        </label>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div class="flex items-center gap-2">
+            <Button variant="outline" size="sm" @click="saveTunnel">Save Tunnel Config</Button>
+            <Button
+              v-if="tunnelMode !== 'external'"
+              variant="secondary"
+              size="sm"
+              @click="
+                webStore.status?.tunnel.status === 'connected' || webStore.status?.tunnel.status === 'starting'
+                  ? webStore.stopTunnel()
+                  : webStore.startTunnel()
+              "
+            >
+              {{
+                webStore.status?.tunnel.status === 'connected' || webStore.status?.tunnel.status === 'starting'
+                  ? 'Stop Tunnel'
+                  : 'Start Tunnel'
+              }}
+            </Button>
+          </div>
+
+          <Button
+            variant="ghost"
+            size="sm"
+            :disabled="webStore.loading"
+            @click="webStore.installCloudflared"
+          >
+            <Download class="h-3.5 w-3.5" />
+            {{
+              webStore.status?.tunnel.binary.installed
+                ? `cloudflared ${webStore.status.tunnel.binary.version ?? ''}`
+                : 'Install cloudflared'
+            }}
+          </Button>
+        </div>
+
+        <div v-if="webStore.status?.tunnel.lastError || webStore.error" class="text-xs text-red-600 dark:text-red-400">
+          {{ webStore.status?.tunnel.lastError || webStore.error }}
+        </div>
+      </div>
+    </div>
+  </Dialog>
+</template>

@@ -1,0 +1,738 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use ytm_deck_core::innertube::InnerTubeClient;
+use ytm_deck_core::models::{
+    AppSettings, DraftPlaylist, GoogleAuthStatus, JobEvent, PlaylistPrivacy,
+    PublicSettingsView, PublishRequest, QuotaSnapshot, ResolveRequest, ResolvedTrackRow,
+    RunHistoryEntry, YouTubePlaylistItemSummary, YouTubePlaylistSummary,
+};
+use ytm_deck_core::storage::{now_epoch_secs, AppStorage};
+use ytm_deck_core::youtube_api::{
+    build_authorization_url, generate_pkce_pair, YouTubeApiClient,
+};
+
+mod tray;
+mod tunnel;
+mod tunnel_config;
+mod web_server;
+
+use tunnel::{TunnelBinaryInfo, TunnelManager};
+use tunnel_config::{
+    app_runtime_dir, load_tunnel_config, load_tunnel_token, save_tunnel_config, save_tunnel_token,
+    PersistedTunnelConfig, TunnelMode, TunnelProtocol,
+};
+use web_server::{WebHostController, WebServerConfig, WebServerStatus};
+
+#[derive(Debug, Clone)]
+pub struct PendingOAuthSession {
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub created_at: i64,
+}
+
+pub struct AppState {
+    pub storage: AppStorage,
+    pub innertube: InnerTubeClient,
+    pub youtube: YouTubeApiClient,
+    pub tunnel: TunnelManager,
+    pub web_host: WebHostController,
+    pub jobs: Arc<Mutex<HashMap<String, broadcast::Sender<JobEvent>>>>,
+    pub pending_oauth: Arc<Mutex<HashMap<String, PendingOAuthSession>>>,
+    pub is_quitting: AtomicBool,
+}
+
+impl AppState {
+    pub fn web_server_status(&self) -> WebServerStatus {
+        self.web_host.snapshot(self.tunnel.snapshot())
+    }
+}
+
+pub(crate) fn mask_client_id(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix: String = trimmed.chars().take(12).collect();
+    let suffix: String = trimmed
+        .chars()
+        .rev()
+        .take(10)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    Some(format!("{prefix}...{suffix}"))
+}
+
+pub(crate) fn build_public_settings_view(storage: &AppStorage) -> PublicSettingsView {
+    let settings = storage.load_settings();
+    let secrets = storage.load_secrets();
+    let cache = storage.load_match_cache();
+    PublicSettingsView {
+        settings,
+        has_google_client_id: !secrets.google_client_id.trim().is_empty(),
+        google_client_id_masked: mask_client_id(&secrets.google_client_id),
+        has_google_client_secret: !secrets.google_client_secret.trim().is_empty(),
+        match_cache_count: cache.entries.len(),
+    }
+}
+
+pub(crate) fn apply_settings_update(
+    storage: &AppStorage,
+    settings: Option<AppSettings>,
+    google_client_id: Option<String>,
+    google_client_secret: Option<String>,
+) -> PublicSettingsView {
+    if let Some(s) = settings {
+        let _ = storage.save_settings(&s);
+    }
+    if google_client_id.is_some() || google_client_secret.is_some() {
+        let mut secrets = storage.load_secrets();
+        if let Some(cid) = google_client_id {
+            let trimmed = cid.trim().to_string();
+            if !trimmed.is_empty() {
+                secrets.google_client_id = trimmed;
+            }
+        }
+        if let Some(csec) = google_client_secret {
+            let trimmed = csec.trim().to_string();
+            if !trimmed.is_empty() {
+                secrets.google_client_secret = trimmed;
+            }
+        }
+        let _ = storage.save_secrets(&secrets);
+    }
+    build_public_settings_view(storage)
+}
+
+pub(crate) fn start_google_oauth_flow(
+    state: &AppState,
+    redirect_uri: &str,
+) -> Result<String, String> {
+    let secrets = state.storage.load_secrets();
+    if secrets.google_client_id.trim().is_empty() || secrets.google_client_secret.trim().is_empty()
+    {
+        return Err(
+            "Enter your Google Cloud OAuth Client ID and Secret in Settings first.".to_string(),
+        );
+    }
+
+    let pkce = generate_pkce_pair();
+    let oauth_state = Uuid::new_v4().to_string();
+    let auth_url = build_authorization_url(
+        secrets.google_client_id.trim(),
+        redirect_uri,
+        &oauth_state,
+        &pkce.challenge,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let now = now_epoch_secs();
+    let mut map = state.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| now - v.created_at < 600);
+    map.insert(
+        oauth_state,
+        PendingOAuthSession {
+            code_verifier: pkce.verifier,
+            redirect_uri: redirect_uri.to_string(),
+            created_at: now,
+        },
+    );
+
+    Ok(auth_url)
+}
+
+pub(crate) async fn finish_google_oauth_callback(
+    app: &AppHandle,
+    state: &AppState,
+    oauth_state: &str,
+    code: &str,
+) -> Result<String, String> {
+    let pending = {
+        let mut map = state.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(oauth_state)
+    }
+    .ok_or_else(|| "OAuth state expired or invalid. Please try connecting again.".to_string())?;
+
+    let mut secrets = state.storage.load_secrets();
+    let tok = state
+        .youtube
+        .exchange_authorization_code(
+            secrets.google_client_id.trim(),
+            secrets.google_client_secret.trim(),
+            code,
+            &pending.redirect_uri,
+            &pending.code_verifier,
+        )
+        .await
+        .map_err(|e| format!("Token exchange failed: {e}"))?;
+
+    let channel = state
+        .youtube
+        .get_authenticated_channel(&tok.access_token)
+        .await
+        .map_err(|e| format!("Failed loading YouTube channel profile: {e}"))?;
+
+    secrets.google_access_token = tok.access_token;
+    secrets.google_token_expires_at = Some(now_epoch_secs() + tok.expires_in);
+    if let Some(rt) = tok.refresh_token {
+        if !rt.trim().is_empty() {
+            secrets.google_refresh_token = rt;
+        }
+    }
+    secrets.google_needs_reconnect = false;
+    secrets.google_last_error = None;
+    secrets.google_channel = Some(channel.clone());
+    state
+        .storage
+        .save_secrets(&secrets)
+        .map_err(|e| format!("Failed saving Google tokens: {e}"))?;
+
+    let status = ytm_deck_core::get_google_auth_status(&state.storage);
+    let _ = app.emit("google-auth-updated", &status);
+    Ok(channel.title)
+}
+
+pub(crate) async fn fetch_my_playlists(
+    state: &AppState,
+) -> Result<Vec<YouTubePlaylistSummary>, String> {
+    let token = ytm_deck_core::ensure_valid_access_token(&state.storage, &state.youtube)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (playlists, quota_used) = state
+        .youtube
+        .list_my_playlists(&token)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.storage.add_quota_units(quota_used);
+    Ok(playlists)
+}
+
+pub(crate) async fn fetch_playlist_items(
+    state: &AppState,
+    playlist_id: &str,
+) -> Result<Vec<YouTubePlaylistItemSummary>, String> {
+    let token = ytm_deck_core::ensure_valid_access_token(&state.storage, &state.youtube)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (items, quota_used) = state
+        .youtube
+        .list_playlist_items(&token, playlist_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.storage.add_quota_units(quota_used);
+    Ok(items)
+}
+
+fn register_job_channel(state: &AppState, job_id: &str) -> broadcast::Sender<JobEvent> {
+    let (tx, _) = broadcast::channel(256);
+    let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.insert(job_id.to_string(), tx.clone());
+    tx
+}
+
+fn cleanup_job_later(jobs: Arc<Mutex<HashMap<String, broadcast::Sender<JobEvent>>>>, job_id: String) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        jobs.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
+    });
+}
+
+pub(crate) fn spawn_resolve_job(app: AppHandle, req: ResolveRequest) -> String {
+    let job_id = Uuid::new_v4().to_string();
+    let state = app.state::<AppState>();
+    let tx = register_job_channel(&state, &job_id);
+    let jobs_ref = state.jobs.clone();
+    let storage = state.storage.clone();
+    let innertube = state.innertube.clone();
+    let youtube = state.youtube.clone();
+    let jid = job_id.clone();
+
+    tokio::spawn(async move {
+        let app_emit = app.clone();
+        let tx_emit = tx.clone();
+        let result = ytm_deck_core::resolve_tracklist_with_events(
+            &jid,
+            &req,
+            &storage,
+            &innertube,
+            &youtube,
+            move |ev| {
+                let _ = tx_emit.send(ev.clone());
+                let _ = app_emit.emit("job-event", &ev);
+            },
+        )
+        .await;
+
+        let complete_ev = JobEvent::Complete {
+            job_id: jid.clone(),
+            result: serde_json::to_value(&result).unwrap_or_default(),
+        };
+        let _ = tx.send(complete_ev.clone());
+        let _ = app.emit("job-event", &complete_ev);
+        cleanup_job_later(jobs_ref, jid);
+    });
+
+    job_id
+}
+
+pub(crate) fn spawn_publish_job(app: AppHandle, req: PublishRequest) -> String {
+    let job_id = Uuid::new_v4().to_string();
+    let state = app.state::<AppState>();
+    let tx = register_job_channel(&state, &job_id);
+    let jobs_ref = state.jobs.clone();
+    let storage = state.storage.clone();
+    let youtube = state.youtube.clone();
+    let jid = job_id.clone();
+
+    tokio::spawn(async move {
+        let app_emit = app.clone();
+        let tx_emit = tx.clone();
+        match ytm_deck_core::publish_playlist_with_events(
+            &jid,
+            &req,
+            &storage,
+            &youtube,
+            move |ev| {
+                let _ = tx_emit.send(ev.clone());
+                let _ = app_emit.emit("job-event", &ev);
+            },
+        )
+        .await
+        {
+            Ok(result) => {
+                let ev = JobEvent::Complete {
+                    job_id: jid.clone(),
+                    result: serde_json::to_value(&result).unwrap_or_default(),
+                };
+                let _ = tx.send(ev.clone());
+                let _ = app.emit("job-event", &ev);
+            }
+            Err(err) => {
+                let ev = JobEvent::Error {
+                    job_id: jid.clone(),
+                    message: err.to_string(),
+                };
+                let _ = tx.send(ev.clone());
+                let _ = app.emit("job-event", &ev);
+            }
+        }
+        cleanup_job_later(jobs_ref, jid);
+    });
+
+    job_id
+}
+
+pub(crate) fn spawn_resume_job(app: AppHandle, run_id: String) -> String {
+    let job_id = Uuid::new_v4().to_string();
+    let state = app.state::<AppState>();
+    let tx = register_job_channel(&state, &job_id);
+    let jobs_ref = state.jobs.clone();
+    let storage = state.storage.clone();
+    let youtube = state.youtube.clone();
+    let jid = job_id.clone();
+
+    tokio::spawn(async move {
+        let app_emit = app.clone();
+        let tx_emit = tx.clone();
+        match ytm_deck_core::resume_publish_run(
+            &jid,
+            &run_id,
+            &storage,
+            &youtube,
+            move |ev| {
+                let _ = tx_emit.send(ev.clone());
+                let _ = app_emit.emit("job-event", &ev);
+            },
+        )
+        .await
+        {
+            Ok(result) => {
+                let ev = JobEvent::Complete {
+                    job_id: jid.clone(),
+                    result: serde_json::to_value(&result).unwrap_or_default(),
+                };
+                let _ = tx.send(ev.clone());
+                let _ = app.emit("job-event", &ev);
+            }
+            Err(err) => {
+                let ev = JobEvent::Error {
+                    job_id: jid.clone(),
+                    message: err.to_string(),
+                };
+                let _ = tx.send(ev.clone());
+                let _ = app.emit("job-event", &ev);
+            }
+        }
+        cleanup_job_later(jobs_ref, jid);
+    });
+
+    job_id
+}
+
+#[tauri::command]
+fn get_google_auth_status_cmd(state: tauri::State<'_, AppState>) -> GoogleAuthStatus {
+    ytm_deck_core::get_google_auth_status(&state.storage)
+}
+
+#[tauri::command]
+async fn start_google_oauth_cmd(app: AppHandle) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let port = state.web_host.current_port();
+    web_server::ensure_loopback_oauth_listener(app.clone(), port).await?;
+    let redirect_uri = format!("http://127.0.0.1:{port}/api/auth/google/callback");
+    let auth_url = start_google_oauth_flow(&state, &redirect_uri)?;
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|e| format!("Failed opening browser for Google sign-in: {e}"))?;
+    Ok(auth_url)
+}
+
+#[tauri::command]
+fn disconnect_google_cmd(app: AppHandle, state: tauri::State<'_, AppState>) -> GoogleAuthStatus {
+    let mut secrets = state.storage.load_secrets();
+    secrets.google_access_token.clear();
+    secrets.google_refresh_token.clear();
+    secrets.google_token_expires_at = None;
+    secrets.google_needs_reconnect = false;
+    secrets.google_last_error = None;
+    secrets.google_channel = None;
+    let _ = state.storage.save_secrets(&secrets);
+    let status = ytm_deck_core::get_google_auth_status(&state.storage);
+    let _ = app.emit("google-auth-updated", &status);
+    status
+}
+
+#[tauri::command]
+fn start_resolve_job_cmd(app: AppHandle, request: ResolveRequest) -> String {
+    spawn_resolve_job(app, request)
+}
+
+#[tauri::command]
+async fn resolve_single_line_cmd(
+    state: tauri::State<'_, AppState>,
+    line_number: usize,
+    raw_line: String,
+    verify_auto_generated: bool,
+) -> Result<ResolvedTrackRow, String> {
+    Ok(ytm_deck_core::resolve_single_line(
+        line_number,
+        &raw_line,
+        verify_auto_generated,
+        &state.storage,
+        &state.innertube,
+        &state.youtube,
+    )
+    .await)
+}
+
+#[tauri::command]
+fn start_publish_job_cmd(app: AppHandle, request: PublishRequest) -> String {
+    spawn_publish_job(app, request)
+}
+
+#[tauri::command]
+fn start_resume_job_cmd(app: AppHandle, run_id: String) -> String {
+    spawn_resume_job(app, run_id)
+}
+
+#[tauri::command]
+async fn list_playlists_cmd(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<YouTubePlaylistSummary>, String> {
+    fetch_my_playlists(&state).await
+}
+
+#[tauri::command]
+async fn list_playlist_items_cmd(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+) -> Result<Vec<YouTubePlaylistItemSummary>, String> {
+    fetch_playlist_items(&state, &playlist_id).await
+}
+
+#[tauri::command]
+fn list_drafts_cmd(state: tauri::State<'_, AppState>) -> Vec<DraftPlaylist> {
+    state.storage.load_drafts()
+}
+
+#[tauri::command]
+fn save_draft_cmd(
+    state: tauri::State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    description: String,
+    privacy: PlaylistPrivacy,
+    append_playlist_id: Option<String>,
+    append_playlist_title: Option<String>,
+    raw_lines: String,
+) -> Result<DraftPlaylist, String> {
+    let draft = ytm_deck_core::build_new_draft(
+        id,
+        name,
+        description,
+        privacy,
+        append_playlist_id,
+        append_playlist_title,
+        raw_lines,
+    );
+    state
+        .storage
+        .upsert_draft(draft.clone())
+        .map_err(|e| e.to_string())?;
+    Ok(draft)
+}
+
+#[tauri::command]
+fn delete_draft_cmd(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    state.storage.delete_draft(&id).map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_history_cmd(state: tauri::State<'_, AppState>) -> Vec<RunHistoryEntry> {
+    state.storage.load_history()
+}
+
+#[tauri::command]
+fn delete_history_cmd(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    state.storage.delete_history(&id).map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_quota_snapshot_cmd(state: tauri::State<'_, AppState>) -> QuotaSnapshot {
+    state.storage.load_quota_snapshot()
+}
+
+#[tauri::command]
+fn get_settings_cmd(state: tauri::State<'_, AppState>) -> PublicSettingsView {
+    build_public_settings_view(&state.storage)
+}
+
+#[tauri::command]
+fn save_settings_cmd(
+    state: tauri::State<'_, AppState>,
+    settings: Option<AppSettings>,
+    google_client_id: Option<String>,
+    google_client_secret: Option<String>,
+) -> PublicSettingsView {
+    apply_settings_update(&state.storage, settings, google_client_id, google_client_secret)
+}
+
+#[tauri::command]
+fn clear_match_cache_cmd(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.storage.clear_match_cache().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_web_server_status(state: tauri::State<'_, AppState>) -> WebServerStatus {
+    state.web_server_status()
+}
+
+#[tauri::command]
+async fn start_web_server_cmd(
+    app: AppHandle,
+    config: WebServerConfig,
+) -> Result<WebServerStatus, String> {
+    web_server::start_web_server(app, config).await
+}
+
+#[tauri::command]
+async fn stop_web_server_cmd(app: AppHandle) -> Result<WebServerStatus, String> {
+    web_server::stop_web_server(app).await
+}
+
+#[tauri::command]
+fn get_tunnel_config_cmd(state: tauri::State<'_, AppState>) -> serde_json::Value {
+    let cfg = load_tunnel_config();
+    let has_token = !load_tunnel_token(&state.storage).trim().is_empty();
+    serde_json::json!({
+        "config": cfg,
+        "hasToken": has_token,
+    })
+}
+
+#[tauri::command]
+async fn update_tunnel_config_cmd(
+    app: AppHandle,
+    mode: TunnelMode,
+    protocol: TunnelProtocol,
+    auto_start_tunnel: bool,
+    public_tunnel_url: String,
+    tunnel_token: Option<String>,
+) -> Result<WebServerStatus, String> {
+    let state = app.state::<AppState>();
+    let cfg = PersistedTunnelConfig {
+        mode,
+        protocol,
+        auto_start_tunnel,
+        public_tunnel_url,
+    };
+    save_tunnel_config(&cfg);
+    if let Some(tok) = tunnel_token {
+        save_tunnel_token(&state.storage, &tok);
+    }
+    state.tunnel.set_mode_and_protocol(mode, protocol);
+    let status = state.web_server_status();
+    let _ = app.emit("web-server-status-changed", &status);
+    tray::refresh_tray_menu(&app);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn start_tunnel_cmd(app: AppHandle) -> Result<WebServerStatus, String> {
+    let state = app.state::<AppState>();
+    let cfg = load_tunnel_config();
+    let port = state.web_host.current_port();
+    let token = if cfg.mode == TunnelMode::ManagedToken {
+        Some(load_tunnel_token(&state.storage))
+    } else {
+        None
+    };
+    state
+        .tunnel
+        .start(cfg.mode, cfg.protocol, port, token)
+        .await?;
+    let status = state.web_server_status();
+    let _ = app.emit("web-server-status-changed", &status);
+    tray::refresh_tray_menu(&app);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn stop_tunnel_cmd(app: AppHandle) -> Result<WebServerStatus, String> {
+    let state = app.state::<AppState>();
+    state.tunnel.stop().await;
+    let status = state.web_server_status();
+    let _ = app.emit("web-server-status-changed", &status);
+    tray::refresh_tray_menu(&app);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn install_cloudflared_cmd(app: AppHandle) -> Result<TunnelBinaryInfo, String> {
+    let state = app.state::<AppState>();
+    let info = state.tunnel.install_or_update().await?;
+    let _ = app.emit("web-server-status-changed", state.web_server_status());
+    Ok(info)
+}
+
+#[tauri::command]
+async fn check_cloudflared_update_cmd(
+    app: AppHandle,
+    force: bool,
+) -> Result<TunnelBinaryInfo, String> {
+    let state = app.state::<AppState>();
+    let info = state.tunnel.check_latest_release(force).await?;
+    let _ = app.emit("web-server-status-changed", state.web_server_status());
+    Ok(info)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let storage = AppStorage::default_location();
+    let tunnel_cfg = load_tunnel_config();
+    let bin_dir = app_runtime_dir().join("bin");
+    let tunnel = TunnelManager::new(bin_dir, tunnel_cfg.mode, tunnel_cfg.protocol);
+
+    let app_state = AppState {
+        storage,
+        innertube: InnerTubeClient::new(),
+        youtube: YouTubeApiClient::new(),
+        tunnel,
+        web_host: WebHostController::new(),
+        jobs: Arc::new(Mutex::new(HashMap::new())),
+        pending_oauth: Arc::new(Mutex::new(HashMap::new())),
+        is_quitting: AtomicBool::new(false),
+    };
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(app_state)
+        .setup(|app| {
+            let app_handle = app.handle().clone();
+            let state = app.state::<AppState>();
+
+            let handle_for_change = app_handle.clone();
+            state.tunnel.set_on_change(move || {
+                let st = handle_for_change.state::<AppState>();
+                let _ = handle_for_change.emit("web-server-status-changed", st.web_server_status());
+                tray::refresh_tray_menu(&handle_for_change);
+            });
+
+            let handle_for_log = app_handle.clone();
+            state.tunnel.set_on_log(move |level, msg| {
+                let st = handle_for_log.state::<AppState>();
+                st.web_host.push_log(level, msg);
+            });
+
+            tray::setup_tray(app)?;
+
+            if let Some(win) = app.get_webview_window("main") {
+                let win_app = app_handle.clone();
+                win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        let st = win_app.state::<AppState>();
+                        if !st.is_quitting.load(Ordering::SeqCst) {
+                            api.prevent_close();
+                            tray::hide_main_window(&win_app);
+                        }
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_google_auth_status_cmd,
+            start_google_oauth_cmd,
+            disconnect_google_cmd,
+            start_resolve_job_cmd,
+            resolve_single_line_cmd,
+            start_publish_job_cmd,
+            start_resume_job_cmd,
+            list_playlists_cmd,
+            list_playlist_items_cmd,
+            list_drafts_cmd,
+            save_draft_cmd,
+            delete_draft_cmd,
+            list_history_cmd,
+            delete_history_cmd,
+            get_quota_snapshot_cmd,
+            get_settings_cmd,
+            save_settings_cmd,
+            clear_match_cache_cmd,
+            get_web_server_status,
+            start_web_server_cmd,
+            stop_web_server_cmd,
+            get_tunnel_config_cmd,
+            update_tunnel_config_cmd,
+            start_tunnel_cmd,
+            stop_tunnel_cmd,
+            install_cloudflared_cmd,
+            check_cloudflared_update_cmd
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building YTM-Deck tauri application");
+
+    app.run(|app_handle, event| {
+        match event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                tray::show_main_window(app_handle);
+            }
+            RunEvent::Exit => {
+                app_handle.state::<AppState>().tunnel.force_kill_sync();
+                web_server::shutdown_web_server_sync(app_handle);
+            }
+            _ => {}
+        }
+    });
+}

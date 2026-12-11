@@ -1,0 +1,243 @@
+import { ref } from 'vue';
+import type {
+  DraftPlaylist,
+  GoogleAuthStatus,
+  JobEvent,
+  PublicSettingsView,
+  PublishRequest,
+  PublishResult,
+  QuotaSnapshot,
+  ResolvedTrackRow,
+  ResolveRequest,
+  ResolveResult,
+  RunHistoryEntry,
+  SaveDraftInput,
+  UpdateSettingsInput,
+  YouTubePlaylistItemSummary,
+  YouTubePlaylistSummary,
+  YtmDeckTransport,
+} from './platform.ts';
+
+export const webAuthRequired = ref(false);
+export const webAuthenticated = ref(true);
+export const webAuthError = ref<string | null>(null);
+
+export function formatPasscodeInput(
+  rawValue: string,
+  prevValue: string,
+  isDeletingBackward: boolean
+): string {
+  const cleanRaw = rawValue.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8);
+  const cleanPrev = prevValue.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8);
+
+  if (isDeletingBackward) {
+    if (
+      prevValue.endsWith('-') &&
+      !rawValue.includes('-') &&
+      cleanRaw === cleanPrev &&
+      cleanRaw.length === 4
+    ) {
+      return cleanRaw.slice(0, 3);
+    }
+    if (cleanRaw.length <= 4) {
+      return cleanRaw;
+    }
+    return `${cleanRaw.slice(0, 4)}-${cleanRaw.slice(4)}`;
+  }
+
+  if (cleanRaw.length < 4) {
+    return cleanRaw;
+  }
+  return `${cleanRaw.slice(0, 4)}-${cleanRaw.slice(4)}`;
+}
+
+export interface HealthProbeResult {
+  isYtmDeckWeb: boolean;
+  version: string;
+  authRequired: boolean;
+  authenticated: boolean;
+}
+
+export async function probeHealth(): Promise<HealthProbeResult> {
+  try {
+    const resp = await fetch('/api/health', { credentials: 'include' });
+    if (!resp.ok) {
+      return { isYtmDeckWeb: false, version: '', authRequired: false, authenticated: false };
+    }
+    const data = (await resp.json()) as Partial<HealthProbeResult>;
+    const isWeb = Boolean(data.isYtmDeckWeb);
+    webAuthRequired.value = Boolean(data.authRequired);
+    webAuthenticated.value = data.authenticated ?? !data.authRequired;
+    return {
+      isYtmDeckWeb: isWeb,
+      version: data.version ?? '',
+      authRequired: Boolean(data.authRequired),
+      authenticated: webAuthenticated.value,
+    };
+  } catch {
+    return { isYtmDeckWeb: false, version: '', authRequired: false, authenticated: false };
+  }
+}
+
+export async function loginWithPasscode(passcode: string): Promise<boolean> {
+  webAuthError.value = null;
+  const resp = await fetch('/api/auth/login', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode }),
+  });
+
+  if (resp.ok) {
+    webAuthenticated.value = true;
+    webAuthError.value = null;
+    return true;
+  }
+
+  let message = 'Invalid passcode';
+  try {
+    const body = (await resp.json()) as { error?: string };
+    if (body.error) message = body.error;
+  } catch {
+    // ignore JSON error
+  }
+  webAuthError.value = message;
+  return false;
+}
+
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, {
+    ...init,
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  if (resp.status === 401) {
+    webAuthenticated.value = false;
+    webAuthRequired.value = true;
+    throw new Error('Authentication required');
+  }
+
+  if (!resp.ok) {
+    let errText = `HTTP ${resp.status}`;
+    try {
+      const body = (await resp.json()) as { error?: string };
+      if (body.error) errText = body.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(errText);
+  }
+
+  return (await resp.json()) as T;
+}
+
+function subscribeJobSse<T>(jobId: string, onEvent: (ev: JobEvent) => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const source = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`, {
+      withCredentials: true,
+    });
+    let finished = false;
+
+    source.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data) as JobEvent;
+        onEvent(ev);
+        if (ev.eventType === 'complete') {
+          finished = true;
+          source.close();
+          resolve(ev.result as T);
+        } else if (ev.eventType === 'error') {
+          finished = true;
+          source.close();
+          reject(new Error(ev.message));
+        }
+      } catch (err) {
+        if (!finished) {
+          finished = true;
+          source.close();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    };
+
+    source.onerror = () => {
+      if (!finished) {
+        finished = true;
+        source.close();
+        reject(new Error('Lost SSE connection to YTM-Deck host'));
+      }
+    };
+  });
+}
+
+export const webTransport: YtmDeckTransport = {
+  getGoogleAuthStatus: () => apiJson<GoogleAuthStatus>('/api/auth/google/status'),
+  startGoogleOAuth: async () => {
+    const res = await apiJson<{ authUrl: string }>('/api/auth/google/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    window.open(res.authUrl, '_blank', 'noopener');
+    return res.authUrl;
+  },
+  disconnectGoogle: () =>
+    apiJson<GoogleAuthStatus>('/api/auth/google/disconnect', { method: 'POST' }),
+  runResolveJob: async (req: ResolveRequest, onEvent) => {
+    const { jobId } = await apiJson<{ jobId: string }>('/api/resolve', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+    return subscribeJobSse<ResolveResult>(jobId, onEvent);
+  },
+  resolveSingleLine: (lineNumber, rawLine, verifyAutoGenerated) =>
+    apiJson<ResolvedTrackRow>('/api/resolve/line', {
+      method: 'POST',
+      body: JSON.stringify({ lineNumber, rawLine, verifyAutoGenerated }),
+    }),
+  runPublishJob: async (req: PublishRequest, onEvent) => {
+    const { jobId } = await apiJson<{ jobId: string }>('/api/publish', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+    return subscribeJobSse<PublishResult>(jobId, onEvent);
+  },
+  runResumeJob: async (runId, onEvent) => {
+    const { jobId } = await apiJson<{ jobId: string }>(
+      `/api/publish/resume/${encodeURIComponent(runId)}`,
+      { method: 'POST' }
+    );
+    return subscribeJobSse<PublishResult>(jobId, onEvent);
+  },
+  listPlaylists: () => apiJson<YouTubePlaylistSummary[]>('/api/playlists'),
+  listPlaylistItems: (playlistId) =>
+    apiJson<YouTubePlaylistItemSummary[]>(
+      `/api/playlists/${encodeURIComponent(playlistId)}/items`
+    ),
+  listDrafts: () => apiJson<DraftPlaylist[]>('/api/drafts'),
+  saveDraft: (input: SaveDraftInput) =>
+    apiJson<DraftPlaylist>('/api/drafts', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deleteDraft: async (id) => {
+    await apiJson(`/api/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  listHistory: () => apiJson<RunHistoryEntry[]>('/api/history'),
+  deleteHistory: async (id) => {
+    await apiJson(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  getQuota: () => apiJson<QuotaSnapshot>('/api/quota'),
+  getSettings: () => apiJson<PublicSettingsView>('/api/settings'),
+  saveSettings: (input: UpdateSettingsInput) =>
+    apiJson<PublicSettingsView>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  clearMatchCache: async () => {
+    await apiJson('/api/cache/matches', { method: 'DELETE' });
+  },
+};

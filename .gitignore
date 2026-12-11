@@ -1,0 +1,20 @@
+# Rust / Cargo
+/target/
+**/target/
+src-tauri/gen/
+
+# Node / Frontend
+node_modules/
+dist/
+*.local
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+*.log
+
+# Local secrets (belt-and-suspenders)
+.secrets.json
+*.secrets.json

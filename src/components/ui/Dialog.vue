@@ -1,0 +1,48 @@
+<script setup lang="ts">
+import {
+  DialogContent,
+  DialogOverlay,
+  DialogPortal,
+  DialogRoot,
+  DialogTitle,
+} from 'reka-ui';
+import { X } from '@lucide/vue';
+
+defineProps<{
+  open: boolean;
+  title: string;
+  maxWidthClass?: string;
+}>();
+
+const emit = defineEmits<{
+  (e: 'update:open', value: boolean): void;
+}>();
+</script>
+
+<template>
+  <DialogRoot :open="open" @update:open="emit('update:open', $event)">
+    <DialogPortal>
+      <DialogOverlay class="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs" />
+      <DialogContent
+        :class="[
+          'fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border)] bg-[var(--card)] text-[var(--card-foreground)] shadow-2xl focus:outline-none max-h-[88vh] flex flex-col',
+          maxWidthClass || 'max-w-2xl',
+        ]"
+      >
+        <div class="flex items-center justify-between border-b border-[var(--border)] px-5 py-4">
+          <DialogTitle class="text-base font-semibold">{{ title }}</DialogTitle>
+          <button
+            type="button"
+            class="rounded-lg p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)] cursor-pointer"
+            @click="emit('update:open', false)"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+        <div class="overflow-y-auto p-5">
+          <slot />
+        </div>
+      </DialogContent>
+    </DialogPortal>
+  </DialogRoot>
+</template>

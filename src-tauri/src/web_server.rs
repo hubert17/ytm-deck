@@ -1,0 +1,1208 @@
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::env;
+use std::fs;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{broadcast, oneshot};
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+
+use crate::tunnel::TunnelRuntimeSnapshot;
+use crate::tunnel_config::{load_tunnel_config, load_tunnel_token, TunnelMode};
+use crate::{
+    finish_google_oauth_callback, start_google_oauth_flow, spawn_publish_job,
+    spawn_resolve_job, spawn_resume_job, AppState,
+};
+use ytm_deck_core::models::{
+    AppSettings, DraftPlaylist, PlaylistPrivacy, PublishRequest, ResolveRequest,
+};
+use ytm_deck_core::resolve_single_line;
+
+pub(crate) const DEFAULT_WEB_PORT: u16 = 48220;
+const SESSION_COOKIE_NAME: &str = "ytmdeck_session";
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(90 * 60);
+const AUTH_WINDOW: Duration = Duration::from_secs(5 * 60);
+const MAX_AUTH_FAILURES: usize = 10;
+const MAX_LOG_ENTRIES: usize = 200;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebServerConfig {
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_bind_mode")]
+    pub bind_mode: String, // "localhost" | "lan"
+    #[serde(default = "default_true")]
+    pub require_passcode: bool,
+    #[serde(default)]
+    pub passcode: Option<String>,
+    #[serde(default)]
+    pub external_url: Option<String>,
+}
+
+fn default_port() -> u16 {
+    DEFAULT_WEB_PORT
+}
+fn default_bind_mode() -> String {
+    "localhost".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for WebServerConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_WEB_PORT,
+            bind_mode: "localhost".to_string(),
+            require_passcode: true,
+            passcode: None,
+            external_url: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebLogEntry {
+    pub timestamp: String,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebServerStatus {
+    pub running: bool,
+    pub port: u16,
+    pub bind_mode: String,
+    pub require_passcode: bool,
+    pub passcode: String,
+    pub local_url: Option<String>,
+    pub lan_url: Option<String>,
+    pub external_url: Option<String>,
+    pub effective_tunnel_url: Option<String>,
+    pub active_sessions: usize,
+    pub tunnel: TunnelRuntimeSnapshot,
+    pub last_error: Option<String>,
+    pub logs: Vec<WebLogEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct SessionRecord {
+    last_seen: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct AuthFailureRecord {
+    count: usize,
+    window_start: Instant,
+}
+
+struct RunningServer {
+    shutdown_tx: oneshot::Sender<()>,
+    join_handle: tokio::task::JoinHandle<()>,
+}
+
+pub struct WebHostController {
+    config: Mutex<WebServerConfig>,
+    running: AtomicBool,
+    active_port: Mutex<u16>,
+    active_passcode: Mutex<String>,
+    last_error: Mutex<Option<String>>,
+    sessions: Mutex<HashMap<String, SessionRecord>>,
+    auth_failures: Mutex<HashMap<IpAddr, AuthFailureRecord>>,
+    logs: Mutex<VecDeque<WebLogEntry>>,
+    server_handle: tokio::sync::Mutex<Option<RunningServer>>,
+}
+
+impl Default for WebHostController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebHostController {
+    pub fn new() -> Self {
+        Self {
+            config: Mutex::new(WebServerConfig::default()),
+            running: AtomicBool::new(false),
+            active_port: Mutex::new(DEFAULT_WEB_PORT),
+            active_passcode: Mutex::new(generate_passcode()),
+            last_error: Mutex::new(None),
+            sessions: Mutex::new(HashMap::new()),
+            auth_failures: Mutex::new(HashMap::new()),
+            logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
+            server_handle: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn last_config(&self) -> WebServerConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn current_port(&self) -> u16 {
+        *self.active_port.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn push_log(&self, level: &str, message: impl Into<String>) {
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        if logs.len() >= MAX_LOG_ENTRIES {
+            logs.pop_front();
+        }
+        logs.push_back(WebLogEntry {
+            timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+            level: level.to_string(),
+            message: message.into(),
+        });
+    }
+
+    pub fn snapshot(&self, tunnel: TunnelRuntimeSnapshot) -> WebServerStatus {
+        let cfg = self.last_config();
+        let running = self.is_running();
+        let port = self.current_port();
+        let passcode = self
+            .active_passcode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let local_url = if running {
+            Some(format!("http://127.0.0.1:{port}"))
+        } else {
+            None
+        };
+        let lan_url = if running && cfg.bind_mode == "lan" {
+            detect_lan_ip().map(|ip| format!("http://{ip}:{port}"))
+        } else {
+            None
+        };
+
+        let tunnel_cfg = load_tunnel_config();
+        let effective_tunnel_url = match tunnel.mode {
+            TunnelMode::QuickTunnel => tunnel.active_url.clone(),
+            TunnelMode::ManagedToken => tunnel
+                .active_url
+                .clone()
+                .or_else(|| {
+                    let trimmed = tunnel_cfg.public_tunnel_url.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }),
+            TunnelMode::External => cfg
+                .external_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+        };
+
+        let now = Instant::now();
+        let active_sessions = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, rec| now.duration_since(rec.last_seen) < SESSION_IDLE_TTL);
+            map.len()
+        };
+
+        let logs = self
+            .logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+
+        WebServerStatus {
+            running,
+            port,
+            bind_mode: cfg.bind_mode,
+            require_passcode: cfg.require_passcode,
+            passcode,
+            local_url,
+            lan_url,
+            external_url: cfg.external_url,
+            effective_tunnel_url,
+            active_sessions,
+            tunnel,
+            last_error: self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            logs,
+        }
+    }
+
+    pub fn validate_passcode(&self, candidate: &str) -> bool {
+        let active = self
+            .active_passcode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let norm_active = active.replace(['-', ' '], "").to_ascii_uppercase();
+        let norm_cand = candidate.replace(['-', ' '], "").to_ascii_uppercase();
+        if norm_active.is_empty() || norm_active.len() != norm_cand.len() {
+            return false;
+        }
+        norm_active.as_bytes().ct_eq(norm_cand.as_bytes()).into()
+    }
+
+    pub fn check_rate_limit(&self, ip: IpAddr) -> bool {
+        let mut map = self.auth_failures.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(rec) = map.get(&ip) {
+            if now.duration_since(rec.window_start) < AUTH_WINDOW && rec.count >= MAX_AUTH_FAILURES
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn record_auth_failure(&self, ip: IpAddr) {
+        let mut map = self.auth_failures.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let entry = map.entry(ip).or_insert(AuthFailureRecord {
+            count: 0,
+            window_start: now,
+        });
+        if now.duration_since(entry.window_start) >= AUTH_WINDOW {
+            entry.count = 1;
+            entry.window_start = now;
+        } else {
+            entry.count += 1;
+        }
+    }
+
+    pub fn clear_auth_failures(&self, ip: IpAddr) {
+        let mut map = self.auth_failures.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&ip);
+    }
+
+    pub fn create_session(&self) -> String {
+        let mut bytes = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let token = hex::encode(bytes);
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            token.clone(),
+            SessionRecord {
+                last_seen: Instant::now(),
+            },
+        );
+        token
+    }
+
+    pub fn verify_session_headers(&self, headers: &HeaderMap) -> bool {
+        let require = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .require_passcode;
+        if !require {
+            return true;
+        }
+        let Some(cookie_token) = extract_session_cookie(headers) else {
+            return false;
+        };
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(rec) = map.get_mut(&cookie_token) {
+            if now.duration_since(rec.last_seen) < SESSION_IDLE_TTL {
+                rec.last_seen = now;
+                return true;
+            }
+            map.remove(&cookie_token);
+        }
+        false
+    }
+}
+
+pub fn generate_passcode() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut bytes = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let chars: Vec<char> = bytes
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect();
+    format!(
+        "{}{}{}{}-{}{}{}{}",
+        chars[0], chars[1], chars[2], chars[3], chars[4], chars[5], chars[6], chars[7]
+    )
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn detect_lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let addr = socket.local_addr().ok()?;
+    Some(addr.ip())
+}
+
+fn resolve_dist_dir(app: Option<&AppHandle>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(app_handle) = app {
+        if let Ok(res_dir) = app_handle.path().resource_dir() {
+            candidates.push(res_dir.join("dist"));
+            candidates.push(res_dir.join("_up_").join("dist"));
+            candidates.push(res_dir);
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("dist"));
+        candidates.push(cwd.join("..").join("dist"));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.join("index.html").is_file())
+}
+
+pub async fn start_web_server(
+    app: AppHandle,
+    config: WebServerConfig,
+) -> Result<WebServerStatus, String> {
+    let state = app.state::<AppState>();
+    let mut handle_guard = state.web_host.server_handle.lock().await;
+
+    if let Some(prev) = handle_guard.take() {
+        let _ = prev.shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), prev.join_handle).await;
+        state.web_host.running.store(false, Ordering::SeqCst);
+    }
+
+    let port = if config.port == 0 {
+        DEFAULT_WEB_PORT
+    } else {
+        config.port
+    };
+    let bind_ip = if config.bind_mode == "lan" {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    let addr: SocketAddr = format!("{bind_ip}:{port}")
+        .parse()
+        .map_err(|e| format!("Invalid bind address: {e}"))?;
+
+    if let Some(custom_pass) = config.passcode.as_deref() {
+        let cleaned = custom_pass.trim();
+        if !cleaned.is_empty() {
+            *state
+                .web_host
+                .active_passcode
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = cleaned.to_string();
+        }
+    }
+
+    *state
+        .web_host
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = config.clone();
+    *state
+        .web_host
+        .active_port
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = port;
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("Failed binding web server on {addr}: {e}"))?;
+
+    let dist_dir = resolve_dist_dir(Some(&app));
+    let router = build_router(app.clone(), dist_dir);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    state.web_host.running.store(true, Ordering::SeqCst);
+    *state
+        .web_host
+        .last_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    state
+        .web_host
+        .push_log("info", format!("Web server listening on http://{addr}"));
+
+    let app_for_task = app.clone();
+    let join_handle = tokio::spawn(async move {
+        let serve_res = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+
+        let st = app_for_task.state::<AppState>();
+        st.web_host.running.store(false, Ordering::SeqCst);
+        if let Err(err) = serve_res {
+            let msg = format!("Web server error: {err}");
+            *st.web_host
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+            st.web_host.push_log("error", msg);
+        }
+        let _ = app_for_task.emit("web-server-status-changed", st.web_server_status());
+    });
+
+    *handle_guard = Some(RunningServer {
+        shutdown_tx,
+        join_handle,
+    });
+    drop(handle_guard);
+
+    // Auto-start tunnel if configured
+    let tunnel_cfg = load_tunnel_config();
+    if tunnel_cfg.auto_start_tunnel && tunnel_cfg.mode != TunnelMode::External {
+        let token = if tunnel_cfg.mode == TunnelMode::ManagedToken {
+            Some(load_tunnel_token(&state.storage))
+        } else {
+            None
+        };
+        let _ = state
+            .tunnel
+            .start(tunnel_cfg.mode, tunnel_cfg.protocol, port, token)
+            .await;
+    }
+
+    let status = state.web_server_status();
+    let _ = app.emit("web-server-status-changed", &status);
+    crate::tray::refresh_tray_menu(&app);
+    Ok(status)
+}
+
+pub async fn stop_web_server(app: AppHandle) -> Result<WebServerStatus, String> {
+    let state = app.state::<AppState>();
+    state.tunnel.stop().await;
+
+    let mut handle_guard = state.web_host.server_handle.lock().await;
+    if let Some(prev) = handle_guard.take() {
+        let _ = prev.shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(3), prev.join_handle).await;
+    }
+    state.web_host.running.store(false, Ordering::SeqCst);
+    state.web_host.push_log("info", "Web server stopped.");
+
+    let status = state.web_server_status();
+    let _ = app.emit("web-server-status-changed", &status);
+    crate::tray::refresh_tray_menu(&app);
+    Ok(status)
+}
+
+pub fn shutdown_web_server_sync(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.web_host.server_handle.try_lock() {
+        if let Some(prev) = guard.take() {
+            let _ = prev.shutdown_tx.send(());
+        }
+    }
+    state.web_host.running.store(false, Ordering::SeqCst);
+}
+
+#[derive(Clone)]
+struct WebRouterState {
+    app: AppHandle,
+    dist_dir: Option<PathBuf>,
+}
+
+fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
+    let router_state = WebRouterState { app, dist_dir };
+    Router::new()
+        .route("/api/health", get(api_health))
+        .route("/api/auth/login", post(api_login))
+        .route("/api/auth/logout", post(api_logout))
+        .route("/api/auth/google/status", get(api_google_status))
+        .route("/api/auth/google/start", post(api_google_start))
+        .route("/api/auth/google/callback", get(api_google_callback))
+        .route("/api/auth/google/disconnect", post(api_google_disconnect))
+        .route("/api/resolve", post(api_resolve))
+        .route("/api/resolve/line", post(api_resolve_line))
+        .route("/api/publish", post(api_publish))
+        .route("/api/publish/resume/{run_id}", post(api_publish_resume))
+        .route("/api/jobs/{job_id}/events", get(api_job_events))
+        .route("/api/playlists", get(api_playlists))
+        .route("/api/playlists/{id}/items", get(api_playlist_items))
+        .route("/api/drafts", get(api_list_drafts).post(api_save_draft))
+        .route("/api/drafts/{id}", delete(api_delete_draft))
+        .route("/api/history", get(api_list_history))
+        .route("/api/history/{id}", delete(api_delete_history))
+        .route("/api/quota", get(api_quota))
+        .route("/api/settings", get(api_get_settings).put(api_save_settings))
+        .route("/api/cache/matches", delete(api_clear_match_cache))
+        .fallback(get(spa_fallback))
+        .with_state(router_state)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthResponse {
+    is_ytm_deck_web: bool,
+    version: &'static str,
+    auth_required: bool,
+    authenticated: bool,
+}
+
+async fn api_health(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+) -> Json<HealthResponse> {
+    let app_state = st.app.state::<AppState>();
+    let require = app_state
+        .web_host
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .require_passcode;
+    let authenticated = app_state.web_host.verify_session_headers(&headers);
+    Json(HealthResponse {
+        is_ytm_deck_web: true,
+        version: env!("CARGO_PKG_VERSION"),
+        auth_required: require,
+        authenticated,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginBody {
+    passcode: String,
+}
+
+async fn api_login(
+    State(st): State<WebRouterState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<LoginBody>,
+) -> Response {
+    let app_state = st.app.state::<AppState>();
+    let ip = addr.ip();
+    if !app_state.web_host.check_rate_limit(ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "Too many failed attempts. Try again in 5 minutes." })),
+        )
+            .into_response();
+    }
+
+    if !app_state.web_host.validate_passcode(&body.passcode) {
+        app_state.web_host.record_auth_failure(ip);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Invalid passcode." })),
+        )
+            .into_response();
+    }
+
+    app_state.web_host.clear_auth_failures(ip);
+    let token = app_state.web_host.create_session();
+    let cookie = format!("{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/");
+
+    let mut resp = Json(serde_json::json!({ "authenticated": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn api_logout() -> Response {
+    let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    let mut resp = Json(serde_json::json!({ "authenticated": false })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+fn require_auth(st: &WebRouterState, headers: &HeaderMap) -> Result<(), Response> {
+    let app_state = st.app.state::<AppState>();
+    if app_state.web_host.verify_session_headers(headers) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({ "error": "Authentication required" })),
+    )
+        .into_response())
+}
+
+async fn api_google_status(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    Json(ytm_deck_core::get_google_auth_status(&app_state.storage)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GoogleStartBody {
+    redirect_uri: Option<String>,
+}
+
+async fn api_google_start(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Json(body): Json<GoogleStartBody>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let redirect_uri = body.redirect_uri.unwrap_or_else(|| {
+        if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+            let proto = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(if host.starts_with("127.0.0.1") || host.starts_with("localhost") {
+                    "http"
+                } else {
+                    "https"
+                });
+            format!("{proto}://{host}/api/auth/google/callback")
+        } else {
+            format!(
+                "http://127.0.0.1:{}/api/auth/google/callback",
+                app_state.web_host.current_port()
+            )
+        }
+    });
+
+    match start_google_oauth_flow(&app_state, &redirect_uri) {
+        Ok(auth_url) => Json(serde_json::json!({ "authUrl": auth_url, "redirectUri": redirect_uri })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct GoogleCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn api_google_callback(
+    State(st): State<WebRouterState>,
+    Query(q): Query<GoogleCallbackQuery>,
+) -> Html<String> {
+    if let Some(err) = q.error {
+        return Html(oauth_result_html(false, &format!("Google authorization canceled or denied: {err}")));
+    }
+    let Some(code) = q.code else {
+        return Html(oauth_result_html(false, "Missing authorization code."));
+    };
+    let Some(oauth_state) = q.state else {
+        return Html(oauth_result_html(false, "Missing OAuth state parameter."));
+    };
+
+    let app_state = st.app.state::<AppState>();
+    match finish_google_oauth_callback(&st.app, &app_state, &oauth_state, &code).await {
+        Ok(channel_name) => Html(oauth_result_html(
+            true,
+            &format!("Connected to YouTube channel '{channel_name}'. You can close this tab and return to YTM-Deck."),
+        )),
+        Err(err) => Html(oauth_result_html(false, &err)),
+    }
+}
+
+async fn api_google_disconnect(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let mut secrets = app_state.storage.load_secrets();
+    secrets.google_access_token.clear();
+    secrets.google_refresh_token.clear();
+    secrets.google_token_expires_at = None;
+    secrets.google_needs_reconnect = false;
+    secrets.google_last_error = None;
+    secrets.google_channel = None;
+    let _ = app_state.storage.save_secrets(&secrets);
+    let status = ytm_deck_core::get_google_auth_status(&app_state.storage);
+    let _ = st.app.emit("google-auth-updated", &status);
+    Json(status).into_response()
+}
+
+async fn api_resolve(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Json(req): Json<ResolveRequest>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let job_id = spawn_resolve_job(st.app.clone(), req);
+    Json(serde_json::json!({ "jobId": job_id })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveLineBody {
+    line_number: usize,
+    raw_line: String,
+    #[serde(default = "default_true")]
+    verify_auto_generated: bool,
+}
+
+async fn api_resolve_line(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Json(body): Json<ResolveLineBody>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let row = resolve_single_line(
+        body.line_number,
+        &body.raw_line,
+        body.verify_auto_generated,
+        &app_state.storage,
+        &app_state.innertube,
+        &app_state.youtube,
+    )
+    .await;
+    Json(row).into_response()
+}
+
+async fn api_publish(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Json(req): Json<PublishRequest>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let job_id = spawn_publish_job(st.app.clone(), req);
+    Json(serde_json::json!({ "jobId": job_id })).into_response()
+}
+
+async fn api_publish_resume(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let job_id = spawn_resume_job(st.app.clone(), run_id);
+    Json(serde_json::json!({ "jobId": job_id })).into_response()
+}
+
+async fn api_job_events(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let rx = {
+        let map = app_state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&job_id).map(|tx| tx.subscribe())
+    };
+    let Some(rx) = rx else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Job not found or already closed" })),
+        )
+            .into_response();
+    };
+
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(ev) => {
+            let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+            Some(Ok::<Event, Infallible>(Event::default().data(payload)))
+        }
+        Err(_) => None,
+    });
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response()
+}
+
+async fn api_playlists(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match crate::fetch_my_playlists(&app_state).await {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_playlist_items(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match crate::fetch_playlist_items(&app_state, &id).await {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_list_drafts(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    Json(app_state.storage.load_drafts()).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveDraftBody {
+    id: Option<String>,
+    name: String,
+    description: String,
+    #[serde(default)]
+    privacy: PlaylistPrivacy,
+    append_playlist_id: Option<String>,
+    append_playlist_title: Option<String>,
+    raw_lines: String,
+}
+
+async fn api_save_draft(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Json(body): Json<SaveDraftBody>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let draft: DraftPlaylist = ytm_deck_core::build_new_draft(
+        body.id,
+        body.name,
+        body.description,
+        body.privacy,
+        body.append_playlist_id,
+        body.append_playlist_title,
+        body.raw_lines,
+    );
+    match app_state.storage.upsert_draft(draft.clone()) {
+        Ok(_) => Json(draft).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_delete_draft(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let _ = app_state.storage.delete_draft(&id);
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn api_list_history(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    Json(app_state.storage.load_history()).into_response()
+}
+
+async fn api_delete_history(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let _ = app_state.storage.delete_history(&id);
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn api_quota(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    Json(app_state.storage.load_quota_snapshot()).into_response()
+}
+
+async fn api_get_settings(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    Json(crate::build_public_settings_view(&app_state.storage)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSettingsBody {
+    pub settings: Option<AppSettings>,
+    pub google_client_id: Option<String>,
+    pub google_client_secret: Option<String>,
+}
+
+async fn api_save_settings(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateSettingsBody>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let view = crate::apply_settings_update(
+        &app_state.storage,
+        body.settings,
+        body.google_client_id,
+        body.google_client_secret,
+    );
+    Json(view).into_response()
+}
+
+async fn api_clear_match_cache(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let _ = app_state.storage.clear_match_cache();
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn spa_fallback(State(st): State<WebRouterState>, uri: Uri) -> Response {
+    let Some(dist_dir) = st.dist_dir.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Frontend dist/ bundle not found. Run 'npm run build' first.",
+        )
+            .into_response();
+    };
+
+    let req_path = uri.path().trim_start_matches('/');
+    if !req_path.is_empty() && !req_path.contains("..") {
+        let candidate = dist_dir.join(req_path);
+        if candidate.is_file() {
+            if let Ok(bytes) = fs::read(&candidate) {
+                let mime = guess_mime(&candidate);
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, mime)
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        }
+    }
+
+    let index_path = dist_dir.join("index.html");
+    match fs::read(&index_path) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => (StatusCode::NOT_FOUND, "index.html missing").into_response(),
+    }
+}
+
+fn guess_mime(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+pub async fn ensure_loopback_oauth_listener(app: AppHandle, port: u16) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if state.web_host.is_running() {
+        return Ok(());
+    }
+    let addr: SocketAddr = format!("127.0.0.1:{port}")
+        .parse()
+        .map_err(|e| format!("Invalid loopback address: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("Cannot bind OAuth callback listener on {addr}: {e}"))?;
+
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let done_tx_slot = Arc::new(Mutex::new(Some(done_tx)));
+    let app_clone = app.clone();
+
+    let router = Router::new().route(
+        "/api/auth/google/callback",
+        get(move |Query(q): Query<GoogleCallbackQuery>| {
+            let app_inner = app_clone.clone();
+            let tx_slot = done_tx_slot.clone();
+            async move {
+                let html = if let Some(err) = q.error {
+                    oauth_result_html(false, &format!("Authorization denied: {err}"))
+                } else if let (Some(code), Some(oauth_state)) = (q.code, q.state) {
+                    let st = app_inner.state::<AppState>();
+                    match finish_google_oauth_callback(&app_inner, &st, &oauth_state, &code).await {
+                        Ok(ch) => oauth_result_html(
+                            true,
+                            &format!("Connected to '{ch}'. You can close this browser tab and return to YTM-Deck."),
+                        ),
+                        Err(e) => oauth_result_html(false, &e),
+                    }
+                } else {
+                    oauth_result_html(false, "Missing OAuth parameters.")
+                };
+                if let Some(tx) = tx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(());
+                }
+                Html(html)
+            }
+        }),
+    );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = done_rx => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+                }
+            })
+            .await;
+    });
+
+    Ok(())
+}
+
+fn oauth_result_html(success: bool, message: &str) -> String {
+    let title = if success {
+        "YTM-Deck Connected"
+    } else {
+        "YTM-Deck Authorization Failed"
+    };
+    let accent = if success { "#10b981" } else { "#ef4444" };
+    let escaped = message
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>{title}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; background:#0f1115; color:#f8fafc; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; }}
+  .card {{ max-width:460px; padding:28px; border-radius:16px; background:#181b22; border:1px solid #272b36; text-align:center; }}
+  .dot {{ width:12px; height:12px; border-radius:999px; background:{accent}; display:inline-block; margin-right:8px; }}
+  h1 {{ font-size:20px; margin:0 0 10px; }}
+  p {{ color:#cbd5e1; line-height:1.5; font-size:14px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1><span class="dot"></span>{title}</h1>
+    <p>{escaped}</p>
+  </div>
+</body>
+</html>"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn passcode_validation_and_rate_limiter_work() {
+        let ctrl = WebHostController::new();
+        let active = ctrl
+            .active_passcode
+            .lock()
+            .unwrap()
+            .clone()
+            .replace('-', "")
+            .to_lowercase();
+        assert!(ctrl.validate_passcode(&active));
+        assert!(!ctrl.validate_passcode("WRONG-CODE"));
+
+        let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        assert!(ctrl.check_rate_limit(ip));
+        for _ in 0..MAX_AUTH_FAILURES {
+            ctrl.record_auth_failure(ip);
+        }
+        assert!(!ctrl.check_rate_limit(ip));
+        ctrl.clear_auth_failures(ip);
+        assert!(ctrl.check_rate_limit(ip));
+    }
+}
