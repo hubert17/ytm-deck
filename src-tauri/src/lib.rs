@@ -238,7 +238,7 @@ fn register_job_channel(state: &AppState, job_id: &str) -> broadcast::Sender<Job
 }
 
 fn cleanup_job_later(jobs: Arc<Mutex<HashMap<String, broadcast::Sender<JobEvent>>>>, job_id: String) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(120)).await;
         jobs.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -256,7 +256,7 @@ pub(crate) fn spawn_resolve_job(app: AppHandle, req: ResolveRequest) -> String {
     let youtube = state.youtube.clone();
     let jid = job_id.clone();
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let app_emit = app.clone();
         let tx_emit = tx.clone();
         let result = ytm_deck_core::resolve_tracklist_with_events(
@@ -293,7 +293,7 @@ pub(crate) fn spawn_publish_job(app: AppHandle, req: PublishRequest) -> String {
     let youtube = state.youtube.clone();
     let jid = job_id.clone();
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let app_emit = app.clone();
         let tx_emit = tx.clone();
         match ytm_deck_core::publish_playlist_with_events(
@@ -340,7 +340,7 @@ pub(crate) fn spawn_resume_job(app: AppHandle, run_id: String) -> String {
     let youtube = state.youtube.clone();
     let jid = job_id.clone();
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let app_emit = app.clone();
         let tx_emit = tx.clone();
         match ytm_deck_core::resume_publish_run(

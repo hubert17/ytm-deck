@@ -19,6 +19,28 @@ A personal, cross-platform (**Windows & macOS**) YouTube Music playlist generato
 
 ---
 
+## Download & Install
+
+Pre-built installers are published on [GitHub Releases](https://github.com/hubert17/ytm-deck/releases):
+
+- **Windows:** `.msi` or NSIS `.exe` installer (uses Microsoft Edge WebView2 Runtime, built into Windows 11 and most Windows 10 systems).
+- **macOS (Apple Silicon):** `.dmg` bundle (`aarch64-apple-darwin`).
+  - Release builds use ad-hoc signing (`"-"`). If macOS Gatekeeper blocks the app on first launch, remove the quarantine attribute and open it again:
+    ```bash
+    xattr -cr /Applications/YTM-Deck.app
+    ```
+
+---
+
+## Quick Start
+
+1. **Resolve (`Artist - Title`):** Paste one song per line (e.g., `Daft Punk - Instant Crush`). By default only clean studio Art Tracks (`ATV`) match; include explicit modifiers like `(Live)` or `(Acoustic)` in a line if you want that specific variant.
+2. **Review:** Inspect matched vs skipped tracks, swap runner-up ATV candidates, or fix typos and retry individual lines.
+3. **Publish:** Choose **Create New Playlist** or **Append to Existing** (duplicate tracks in the target playlist are skipped automatically).
+4. **Tray & Remote Web Host:** Closing the window minimizes YTM-Deck to the system tray. From the tray icon or **Web Host** modal, you can start the local Axum server (`:48220`) and optionally expose it through a **Cloudflare Tunnel** (`cloudflared`) protected by passcode + QR code login.
+
+---
+
 ## Architecture
 
 ```text
@@ -47,8 +69,10 @@ ytm-deck/
 ## Development & Build
 
 ### Prerequisites
-- **Rust** (`rustup`, stable toolchain; MSVC Build Tools on Windows, Xcode CLT on macOS)
+- **Rust** (`rustup`, stable toolchain)
 - **Node.js 22 LTS** & `npm`
+- **Windows:** Visual Studio Build Tools (**Desktop development with C++** / MSVC + Windows 10/11 SDK) and **Microsoft Edge WebView2 Runtime**
+- **macOS:** **Xcode Command Line Tools** (`xcode-select --install`)
 
 ### Commands
 
@@ -68,4 +92,20 @@ npm run tauri dev
 
 # Build release bundle
 npm run tauri build
+```
+
+---
+
+## CI & Releases
+
+The [CI & Release workflow](.github/workflows/release.yml) runs `npm ci`, `npm test`, `npm run build`, and `cargo test --workspace` across Ubuntu, macOS, and Windows on pushes and pull requests to `main`.
+
+Pushing a version tag matching `v*` triggers cross-platform builds (`windows-latest` and `macos-latest` `aarch64-apple-darwin`) and creates a draft GitHub Release once all tests pass. Keep the version aligned across these three files before tagging:
+- `package.json`
+- `Cargo.toml`
+- `src-tauri/tauri.conf.json`
+
+```bash
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin v0.1.0
 ```

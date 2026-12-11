@@ -21,7 +21,7 @@ impl PlaylistPrivacy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum PublishTarget {
     NewPlaylist {
         title: String,
@@ -511,4 +511,63 @@ pub struct PublicSettingsView {
     pub google_client_id_masked: Option<String>,
     pub has_google_client_secret: bool,
     pub match_cache_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_target_variants_deserialize_and_round_trip_camel_case() {
+        let append_json = r#"{
+            "target": {
+                "type": "appendExisting",
+                "playlistId": "PL123",
+                "playlistTitle": "80s Male Ballad"
+            },
+            "tracks": [],
+            "skippedLines": [],
+            "draftId": null
+        }"#;
+        let append_req: PublishRequest =
+            serde_json::from_str(append_json).expect("appendExisting should deserialize");
+        match &append_req.target {
+            PublishTarget::AppendExisting {
+                playlist_id,
+                playlist_title,
+            } => {
+                assert_eq!(playlist_id, "PL123");
+                assert_eq!(playlist_title, "80s Male Ballad");
+            }
+            _ => panic!("expected AppendExisting"),
+        }
+        let round_trip = serde_json::to_value(&append_req).expect("should serialize");
+        assert_eq!(round_trip["target"]["type"], "appendExisting");
+        assert_eq!(round_trip["target"]["playlistId"], "PL123");
+        assert_eq!(round_trip["target"]["playlistTitle"], "80s Male Ballad");
+
+        let new_json = r#"{
+            "target": {
+                "type": "newPlaylist",
+                "title": "My Mix",
+                "description": "Desc",
+                "privacy": "unlisted"
+            },
+            "tracks": []
+        }"#;
+        let new_req: PublishRequest =
+            serde_json::from_str(new_json).expect("newPlaylist should deserialize");
+        match &new_req.target {
+            PublishTarget::NewPlaylist {
+                title,
+                description,
+                privacy,
+            } => {
+                assert_eq!(title, "My Mix");
+                assert_eq!(description, "Desc");
+                assert_eq!(*privacy, PlaylistPrivacy::Unlisted);
+            }
+            _ => panic!("expected NewPlaylist"),
+        }
+    }
 }

@@ -76,10 +76,24 @@ pub fn normalize_for_similarity(raw: &str, strip_studio_tags: bool) -> String {
     clean.trim().to_string()
 }
 
+const LIVE_RELATED_KEYWORDS: &[&str] = &[
+    "live",
+    "concert",
+    "unplugged",
+    "session",
+    "bbc radio",
+    "tiny desk",
+];
+
 fn find_banned_keyword(text: &str, allowed_modifiers: &HashSet<String>) -> Option<String> {
     let lower = text.to_lowercase();
+    let live_allowed = allowed_modifiers.contains("live")
+        || allowed_modifiers.contains("concert")
+        || allowed_modifiers.contains("unplugged");
     for &kw in BANNED_VARIANT_KEYWORDS {
-        if allowed_modifiers.contains(kw) {
+        if allowed_modifiers.contains(kw)
+            || (live_allowed && LIVE_RELATED_KEYWORDS.contains(&kw))
+        {
             continue;
         }
         let pattern = format!(r"\b{}\b", regex::escape(kw));
