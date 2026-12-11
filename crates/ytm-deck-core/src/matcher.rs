@@ -85,22 +85,32 @@ const LIVE_RELATED_KEYWORDS: &[&str] = &[
     "tiny desk",
 ];
 
+fn banned_keyword_regexes() -> &'static [(&'static str, Regex)] {
+    static RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    RES.get_or_init(|| {
+        BANNED_VARIANT_KEYWORDS
+            .iter()
+            .map(|&kw| {
+                let pattern = format!(r"\b{}\b", regex::escape(kw));
+                (kw, Regex::new(&pattern).expect("valid banned keyword regex"))
+            })
+            .collect()
+    })
+}
+
 fn find_banned_keyword(text: &str, allowed_modifiers: &HashSet<String>) -> Option<String> {
     let lower = text.to_lowercase();
     let live_allowed = allowed_modifiers.contains("live")
         || allowed_modifiers.contains("concert")
         || allowed_modifiers.contains("unplugged");
-    for &kw in BANNED_VARIANT_KEYWORDS {
+    for &(kw, ref re) in banned_keyword_regexes() {
         if allowed_modifiers.contains(kw)
             || (live_allowed && LIVE_RELATED_KEYWORDS.contains(&kw))
         {
             continue;
         }
-        let pattern = format!(r"\b{}\b", regex::escape(kw));
-        if let Ok(re) = Regex::new(&pattern) {
-            if re.is_match(&lower) {
-                return Some(kw.to_string());
-            }
+        if re.is_match(&lower) {
+            return Some(kw.to_string());
         }
     }
     None
@@ -143,7 +153,7 @@ fn normalized_levenshtein(a: &str, b: &str) -> f32 {
                 .min(curr[j - 1] + 1)
                 .min(prev[j - 1] + cost);
         }
-        prev.copy_from_slice(&curr);
+        std::mem::swap(&mut prev, &mut curr);
     }
 
     let dist = prev[n] as f32;
@@ -168,17 +178,16 @@ fn similarity_score(input: &str, candidate: &str) -> f32 {
     (0.55 * jacc + 0.45 * lev + contains_bonus).min(1.0)
 }
 
-fn best_artist_similarity(input_artist: &str, candidate_artists: &[String]) -> f32 {
-    let norm_input = normalize_for_similarity(input_artist, false);
+fn best_artist_similarity(norm_input: &str, candidate_artists: &[String]) -> f32 {
     if norm_input.is_empty() || candidate_artists.is_empty() {
         return 0.0;
     }
 
     let combined_artists = candidate_artists.join(" ");
-    let mut best = similarity_score(&norm_input, &normalize_for_similarity(&combined_artists, false));
+    let mut best = similarity_score(norm_input, &normalize_for_similarity(&combined_artists, false));
 
     for artist in candidate_artists {
-        let s = similarity_score(&norm_input, &normalize_for_similarity(artist, false));
+        let s = similarity_score(norm_input, &normalize_for_similarity(artist, false));
         if s > best {
             best = s;
         }
@@ -245,7 +254,9 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
         };
     }
 
+    let norm_input_artist = normalize_for_similarity(&line.artist, false);
     let norm_input_title = normalize_for_similarity(&line.title, true);
+    let input_has_remaster = remaster_hint_regex().is_match(&line.title);
     let mut passing: Vec<TrackCandidate> = Vec::new();
     let mut first_reject_reason: Option<SkipReason> = None;
     let mut top_rejected: Option<RejectedCandidatePreview> = None;
@@ -290,7 +301,7 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
         }
 
         // Gate 3: Artist & Title similarity
-        let artist_score = best_artist_similarity(&line.artist, &raw_cand.artists);
+        let artist_score = best_artist_similarity(&norm_input_artist, &raw_cand.artists);
         let norm_cand_title = normalize_for_similarity(&raw_cand.title, true);
         let title_score = similarity_score(&norm_input_title, &norm_cand_title);
 
@@ -315,9 +326,7 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
 
         // Prefer clean original studio releases slightly above remasters/radio edits
         let mut confidence = 0.50 * title_score + 0.50 * artist_score;
-        if remaster_hint_regex().is_match(&raw_cand.title)
-            && !remaster_hint_regex().is_match(&line.title)
-        {
+        if remaster_hint_regex().is_match(&raw_cand.title) && !input_has_remaster {
             confidence = (confidence - 0.04).max(0.0);
         }
 

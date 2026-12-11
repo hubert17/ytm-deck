@@ -6,6 +6,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, Wry};
 
 use crate::tunnel::TunnelStatus;
+use crate::web_server::WebServerStatus;
 use crate::{web_server, AppState};
 
 const TRAY_ID: &str = "ytm-deck-tray";
@@ -44,10 +45,7 @@ fn tunnel_suffix(status: TunnelStatus) -> &'static str {
     }
 }
 
-fn build_tray_menu(app: &AppHandle) -> Result<Menu<Wry>, tauri::Error> {
-    let state = app.state::<AppState>();
-    let status = state.web_server_status();
-
+fn build_tray_menu(app: &AppHandle, status: &WebServerStatus) -> Result<Menu<Wry>, tauri::Error> {
     let suffix = tunnel_suffix(status.tunnel.status);
     let status_label = if status.running {
         format!("Web Server: Running (:{}){}", status.port, suffix)
@@ -97,11 +95,11 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<Wry>, tauri::Error> {
 
 pub(crate) fn refresh_tray_menu(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if let Ok(menu) = build_tray_menu(app) {
-            let _ = tray.set_menu(Some(menu));
-        }
         let state = app.state::<AppState>();
         let status = state.web_server_status();
+        if let Ok(menu) = build_tray_menu(app, &status) {
+            let _ = tray.set_menu(Some(menu));
+        }
         let suffix = tunnel_suffix(status.tunnel.status);
         let tooltip = if status.running {
             format!("YTM-Deck — Web Server Running (:{}){}", status.port, suffix)
@@ -154,7 +152,8 @@ fn copy_text_to_clipboard(text: &str) {
 
 pub(crate) fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let app_handle = app.handle();
-    let menu = build_tray_menu(app_handle)?;
+    let status = app_handle.state::<AppState>().web_server_status();
+    let menu = build_tray_menu(app_handle, &status)?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -192,14 +191,21 @@ pub(crate) fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
                     .or(status.lan_url)
                     .or(status.local_url)
                     .unwrap_or_default();
-                copy_text_to_clipboard(&target);
+                if !target.trim().is_empty() {
+                    tauri::async_runtime::spawn_blocking(move || copy_text_to_clipboard(&target));
+                }
             }
             MENU_QUIT_ID => {
                 let app_clone = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app_clone.state::<AppState>();
-                    state.tunnel.stop().await;
-                    web_server::shutdown_web_server_sync(&app_clone);
+                    if tokio::time::timeout(std::time::Duration::from_secs(3), state.tunnel.stop())
+                        .await
+                        .is_err()
+                    {
+                        state.tunnel.force_kill_sync();
+                    }
+                    web_server::shutdown_web_server_graceful(&app_clone, std::time::Duration::from_secs(1)).await;
                     state.is_quitting.store(true, Ordering::SeqCst);
                     app_clone.exit(0);
                 });

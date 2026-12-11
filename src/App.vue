@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import HeaderBar, { type ActiveTab } from '@/components/HeaderBar.vue';
 import GeneratorView from '@/components/GeneratorView.vue';
 import PlaylistsView from '@/components/PlaylistsView.vue';
@@ -82,10 +82,27 @@ watch(showAuthGate, (locked) => {
   }
 });
 
+let mediaQuery: MediaQueryList | null = null;
+
+function handleSystemThemeChange() {
+  if (themePref.value === 'system') {
+    applyTheme('system');
+  }
+}
+
 onMounted(async () => {
   applyTheme(themePref.value);
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    mediaQuery.addEventListener('change', handleSystemThemeChange);
+  }
   await initPlatformRuntime();
   await initAppData();
+});
+
+onUnmounted(() => {
+  mediaQuery?.removeEventListener('change', handleSystemThemeChange);
+  mediaQuery = null;
 });
 </script>
 

@@ -1,19 +1,22 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import {
   Bookmark,
   Check,
   Copy,
   ExternalLink,
   FolderOpen,
+  Loader2,
   Play,
   Trash2,
+  X,
 } from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { openExternalUrl, type DraftPlaylist, type RunHistoryEntry } from '@/services/platform.ts';
+import { useConfirmAction, useTransientKey } from '@/utils/useTransientFlag.ts';
 
 const emit = defineEmits<{
   (e: 'navigateGenerator'): void;
@@ -22,8 +25,24 @@ const emit = defineEmits<{
 const playlistStore = usePlaylistStore();
 const generatorStore = useGeneratorStore();
 
-const copiedRunId = ref<string | null>(null);
-const resumeMessage = ref<string | null>(null);
+const { activeKey: copiedRunId, trigger: triggerCopiedRun } = useTransientKey(1800);
+const { confirmingKey, requestOrConfirm } = useConfirmAction(3000);
+const resumeFeedback = ref<{ tone: 'success' | 'error'; text: string } | null>(null);
+
+const draftRows = computed(() =>
+  playlistStore.drafts.map((draft) => ({
+    draft,
+    updatedLabel: new Date(draft.updatedAt).toLocaleString(),
+    lineCount: draft.rawLines.split(/\r?\n/).filter((l) => l.trim()).length,
+  }))
+);
+
+const historyRows = computed(() =>
+  playlistStore.history.map((entry) => ({
+    entry,
+    createdLabel: new Date(entry.createdAt).toLocaleString(),
+  }))
+);
 
 function loadDraftIntoGenerator(draft: DraftPlaylist) {
   generatorStore.loadDraft(draft);
@@ -33,19 +52,22 @@ function loadDraftIntoGenerator(draft: DraftPlaylist) {
 async function copySkipped(entry: RunHistoryEntry) {
   if (entry.skippedLines.length === 0) return;
   await navigator.clipboard.writeText(entry.skippedLines.join('\n'));
-  copiedRunId.value = entry.id;
-  setTimeout(() => {
-    copiedRunId.value = null;
-  }, 1800);
+  triggerCopiedRun(entry.id);
 }
 
 async function handleResume(entry: RunHistoryEntry) {
-  resumeMessage.value = null;
+  resumeFeedback.value = null;
   try {
     const res = await playlistStore.resumeRun(entry.id);
-    resumeMessage.value = `Resumed "${res.playlistTitle}": added ${res.addedCount} tracks (${res.pendingCount} remaining).`;
+    resumeFeedback.value = {
+      tone: 'success',
+      text: `Resumed "${res.playlistTitle}": added ${res.addedCount} tracks (${res.pendingCount} remaining).`,
+    };
   } catch (e) {
-    resumeMessage.value = e instanceof Error ? e.message : String(e);
+    resumeFeedback.value = {
+      tone: 'error',
+      text: e instanceof Error ? e.message : String(e),
+    };
   }
 }
 </script>
@@ -70,7 +92,7 @@ async function handleResume(entry: RunHistoryEntry) {
 
       <div v-else class="divide-y divide-[var(--border)]">
         <div
-          v-for="draft in playlistStore.drafts"
+          v-for="{ draft, updatedLabel, lineCount } in draftRows"
           :key="draft.id"
           class="flex flex-wrap items-center justify-between gap-3 py-3"
         >
@@ -82,8 +104,7 @@ async function handleResume(entry: RunHistoryEntry) {
               <Badge v-if="draft.appendPlaylistId" tone="accent">Append</Badge>
             </div>
             <div class="text-xs text-[var(--muted-foreground)]">
-              Updated {{ new Date(draft.updatedAt).toLocaleString() }} ·
-              {{ draft.rawLines.split(/\r?\n/).filter((l) => l.trim()).length }} lines
+              Updated {{ updatedLabel }} · {{ lineCount }} lines
             </div>
           </div>
 
@@ -92,8 +113,14 @@ async function handleResume(entry: RunHistoryEntry) {
               <FolderOpen class="h-3.5 w-3.5" />
               Open in Generator
             </Button>
-            <Button variant="ghost" size="icon" @click="playlistStore.deleteDraft(draft.id)">
-              <Trash2 class="h-4 w-4 text-red-500" />
+            <Button
+              :variant="confirmingKey === `draft:${draft.id}` ? 'danger' : 'ghost'"
+              :size="confirmingKey === `draft:${draft.id}` ? 'sm' : 'icon'"
+              :aria-label="`Delete draft ${draft.name || 'Untitled Draft'}`"
+              @click="requestOrConfirm(`draft:${draft.id}`, () => playlistStore.deleteDraft(draft.id))"
+            >
+              <Trash2 v-if="confirmingKey !== `draft:${draft.id}`" class="h-4 w-4 text-red-500" />
+              <span v-else>Confirm?</span>
             </Button>
           </div>
         </div>
@@ -110,10 +137,23 @@ async function handleResume(entry: RunHistoryEntry) {
       </div>
 
       <div
-        v-if="resumeMessage"
-        class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs"
+        v-if="resumeFeedback"
+        :class="[
+          'flex items-start justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs',
+          resumeFeedback.tone === 'error'
+            ? 'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400'
+            : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+        ]"
       >
-        {{ resumeMessage }}
+        <span>{{ resumeFeedback.text }}</span>
+        <button
+          type="button"
+          aria-label="Dismiss message"
+          class="shrink-0 rounded p-0.5 hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+          @click="resumeFeedback = null"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
       </div>
 
       <div
@@ -125,7 +165,7 @@ async function handleResume(entry: RunHistoryEntry) {
 
       <div v-else class="divide-y divide-[var(--border)]">
         <div
-          v-for="entry in playlistStore.history"
+          v-for="{ entry, createdLabel } in historyRows"
           :key="entry.id"
           class="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between"
         >
@@ -139,7 +179,7 @@ async function handleResume(entry: RunHistoryEntry) {
               <Badge tone="neutral">{{ entry.privacy }}</Badge>
             </div>
             <div class="text-xs text-[var(--muted-foreground)]">
-              {{ new Date(entry.createdAt).toLocaleString() }} · Added
+              {{ createdLabel }} · Added
               <span class="font-medium text-[var(--foreground)]">{{ entry.addedCount }}</span> ·
               Duplicates skipped: {{ entry.duplicateSkippedCount }} ·
               Unmatched skipped: {{ entry.skippedLines.length }} ·
@@ -155,8 +195,13 @@ async function handleResume(entry: RunHistoryEntry) {
               :disabled="playlistStore.resumingRunId === entry.id"
               @click="handleResume(entry)"
             >
-              <Play class="h-3.5 w-3.5" />
-              Resume ({{ entry.pendingTracks.length }})
+              <Loader2 v-if="playlistStore.resumingRunId === entry.id" class="h-3.5 w-3.5 animate-spin" />
+              <Play v-else class="h-3.5 w-3.5" />
+              {{
+                playlistStore.resumingRunId === entry.id
+                  ? 'Resuming...'
+                  : `Resume (${entry.pendingTracks.length})`
+              }}
             </Button>
             <Button
               v-if="entry.skippedLines.length > 0"
@@ -166,14 +211,20 @@ async function handleResume(entry: RunHistoryEntry) {
             >
               <Check v-if="copiedRunId === entry.id" class="h-3.5 w-3.5 text-emerald-500" />
               <Copy v-else class="h-3.5 w-3.5" />
-              Copy Skipped ({{ entry.skippedLines.length }})
+              {{ copiedRunId === entry.id ? 'Copied!' : `Copy Skipped (${entry.skippedLines.length})` }}
             </Button>
             <Button variant="secondary" size="sm" @click="openExternalUrl(entry.playlistUrl)">
               <ExternalLink class="h-3.5 w-3.5" />
               Open
             </Button>
-            <Button variant="ghost" size="icon" @click="playlistStore.deleteHistory(entry.id)">
-              <Trash2 class="h-4 w-4 text-red-500" />
+            <Button
+              :variant="confirmingKey === `history:${entry.id}` ? 'danger' : 'ghost'"
+              :size="confirmingKey === `history:${entry.id}` ? 'sm' : 'icon'"
+              :aria-label="`Delete history entry ${entry.playlistTitle}`"
+              @click="requestOrConfirm(`history:${entry.id}`, () => playlistStore.deleteHistory(entry.id))"
+            >
+              <Trash2 v-if="confirmingKey !== `history:${entry.id}`" class="h-4 w-4 text-red-500" />
+              <span v-else>Confirm?</span>
             </Button>
           </div>
         </div>

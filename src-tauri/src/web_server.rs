@@ -10,17 +10,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::env;
-use std::fs;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{broadcast, oneshot};
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::tunnel::TunnelRuntimeSnapshot;
 use crate::tunnel_config::{load_tunnel_config, load_tunnel_token, TunnelMode};
@@ -119,9 +117,16 @@ struct RunningServer {
     join_handle: tokio::task::JoinHandle<()>,
 }
 
+struct OAuthListenerHandle {
+    port: u16,
+    shutdown_tx: oneshot::Sender<()>,
+    join_handle: tokio::task::JoinHandle<()>,
+}
+
 pub struct WebHostController {
     config: Mutex<WebServerConfig>,
     running: AtomicBool,
+    generation: AtomicU64,
     active_port: Mutex<u16>,
     active_passcode: Mutex<String>,
     last_error: Mutex<Option<String>>,
@@ -129,6 +134,7 @@ pub struct WebHostController {
     auth_failures: Mutex<HashMap<IpAddr, AuthFailureRecord>>,
     logs: Mutex<VecDeque<WebLogEntry>>,
     server_handle: tokio::sync::Mutex<Option<RunningServer>>,
+    oauth_listener: tokio::sync::Mutex<Option<OAuthListenerHandle>>,
 }
 
 impl Default for WebHostController {
@@ -142,6 +148,7 @@ impl WebHostController {
         Self {
             config: Mutex::new(WebServerConfig::default()),
             running: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             active_port: Mutex::new(DEFAULT_WEB_PORT),
             active_passcode: Mutex::new(generate_passcode()),
             last_error: Mutex::new(None),
@@ -149,6 +156,7 @@ impl WebHostController {
             auth_failures: Mutex::new(HashMap::new()),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
             server_handle: tokio::sync::Mutex::new(None),
+            oauth_listener: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -200,13 +208,13 @@ impl WebHostController {
             None
         };
 
-        let tunnel_cfg = load_tunnel_config();
         let effective_tunnel_url = match tunnel.mode {
             TunnelMode::QuickTunnel => tunnel.active_url.clone(),
             TunnelMode::ManagedToken => tunnel
                 .active_url
                 .clone()
                 .or_else(|| {
+                    let tunnel_cfg = load_tunnel_config();
                     let trimmed = tunnel_cfg.public_tunnel_url.trim();
                     if trimmed.is_empty() {
                         None
@@ -269,7 +277,7 @@ impl WebHostController {
     }
 
     pub fn check_rate_limit(&self, ip: IpAddr) -> bool {
-        let mut map = self.auth_failures.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.auth_failures.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if let Some(rec) = map.get(&ip) {
             if now.duration_since(rec.window_start) < AUTH_WINDOW && rec.count >= MAX_AUTH_FAILURES
@@ -283,16 +291,12 @@ impl WebHostController {
     pub fn record_auth_failure(&self, ip: IpAddr) {
         let mut map = self.auth_failures.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
+        map.retain(|_, r| now.duration_since(r.window_start) < AUTH_WINDOW);
         let entry = map.entry(ip).or_insert(AuthFailureRecord {
             count: 0,
             window_start: now,
         });
-        if now.duration_since(entry.window_start) >= AUTH_WINDOW {
-            entry.count = 1;
-            entry.window_start = now;
-        } else {
-            entry.count += 1;
-        }
+        entry.count += 1;
     }
 
     pub fn clear_auth_failures(&self, ip: IpAddr) {
@@ -304,14 +308,18 @@ impl WebHostController {
         let mut bytes = [0u8; 24];
         rand::thread_rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
+        let now = Instant::now();
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(
-            token.clone(),
-            SessionRecord {
-                last_seen: Instant::now(),
-            },
-        );
+        map.retain(|_, rec| now.duration_since(rec.last_seen) < SESSION_IDLE_TTL);
+        map.insert(token.clone(), SessionRecord { last_seen: now });
         token
+    }
+
+    pub fn revoke_session_headers(&self, headers: &HeaderMap) {
+        if let Some(cookie_token) = extract_session_cookie(headers) {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&cookie_token);
+        }
     }
 
     pub fn verify_session_headers(&self, headers: &HeaderMap) -> bool {
@@ -391,16 +399,36 @@ fn resolve_dist_dir(app: Option<&AppHandle>) -> Option<PathBuf> {
         .find(|p| p.join("index.html").is_file())
 }
 
+async fn stop_oauth_listener(state: &AppState) {
+    let mut guard = state.web_host.oauth_listener.lock().await;
+    if let Some(mut handle) = guard.take() {
+        let _ = handle.shutdown_tx.send(());
+        if tokio::time::timeout(Duration::from_secs(1), &mut handle.join_handle)
+            .await
+            .is_err()
+        {
+            handle.join_handle.abort();
+        }
+    }
+}
+
 pub async fn start_web_server(
     app: AppHandle,
     config: WebServerConfig,
 ) -> Result<WebServerStatus, String> {
     let state = app.state::<AppState>();
+    stop_oauth_listener(&state).await;
+
     let mut handle_guard = state.web_host.server_handle.lock().await;
 
-    if let Some(prev) = handle_guard.take() {
+    if let Some(mut prev) = handle_guard.take() {
         let _ = prev.shutdown_tx.send(());
-        let _ = tokio::time::timeout(Duration::from_secs(2), prev.join_handle).await;
+        if tokio::time::timeout(Duration::from_secs(2), &mut prev.join_handle)
+            .await
+            .is_err()
+        {
+            prev.join_handle.abort();
+        }
         state.web_host.running.store(false, Ordering::SeqCst);
     }
 
@@ -448,6 +476,7 @@ pub async fn start_web_server(
     let router = build_router(app.clone(), dist_dir);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
+    let my_gen = state.web_host.generation.fetch_add(1, Ordering::SeqCst) + 1;
     state.web_host.running.store(true, Ordering::SeqCst);
     *state
         .web_host
@@ -470,7 +499,9 @@ pub async fn start_web_server(
         .await;
 
         let st = app_for_task.state::<AppState>();
-        st.web_host.running.store(false, Ordering::SeqCst);
+        if st.web_host.generation.load(Ordering::SeqCst) == my_gen {
+            st.web_host.running.store(false, Ordering::SeqCst);
+        }
         if let Err(err) = serve_res {
             let msg = format!("Web server error: {err}");
             *st.web_host
@@ -511,12 +542,19 @@ pub async fn start_web_server(
 pub async fn stop_web_server(app: AppHandle) -> Result<WebServerStatus, String> {
     let state = app.state::<AppState>();
     state.tunnel.stop().await;
+    stop_oauth_listener(&state).await;
 
     let mut handle_guard = state.web_host.server_handle.lock().await;
-    if let Some(prev) = handle_guard.take() {
+    if let Some(mut prev) = handle_guard.take() {
         let _ = prev.shutdown_tx.send(());
-        let _ = tokio::time::timeout(Duration::from_secs(3), prev.join_handle).await;
+        if tokio::time::timeout(Duration::from_secs(3), &mut prev.join_handle)
+            .await
+            .is_err()
+        {
+            prev.join_handle.abort();
+        }
     }
+    state.web_host.generation.fetch_add(1, Ordering::SeqCst);
     state.web_host.running.store(false, Ordering::SeqCst);
     state.web_host.push_log("info", "Web server stopped.");
 
@@ -526,13 +564,36 @@ pub async fn stop_web_server(app: AppHandle) -> Result<WebServerStatus, String> 
     Ok(status)
 }
 
+pub async fn shutdown_web_server_graceful(app: &AppHandle, wait: Duration) {
+    let state = app.state::<AppState>();
+    stop_oauth_listener(&state).await;
+    if let Ok(mut guard) = tokio::time::timeout(wait, state.web_host.server_handle.lock()).await {
+        if let Some(mut prev) = guard.take() {
+            let _ = prev.shutdown_tx.send(());
+            if tokio::time::timeout(wait, &mut prev.join_handle).await.is_err() {
+                prev.join_handle.abort();
+            }
+        }
+    }
+    state.web_host.generation.fetch_add(1, Ordering::SeqCst);
+    state.web_host.running.store(false, Ordering::SeqCst);
+}
+
 pub fn shutdown_web_server_sync(app: &AppHandle) {
     let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.web_host.oauth_listener.try_lock() {
+        if let Some(handle) = guard.take() {
+            let _ = handle.shutdown_tx.send(());
+            handle.join_handle.abort();
+        }
+    }
     if let Ok(mut guard) = state.web_host.server_handle.try_lock() {
         if let Some(prev) = guard.take() {
             let _ = prev.shutdown_tx.send(());
+            prev.join_handle.abort();
         }
     }
+    state.web_host.generation.fetch_add(1, Ordering::SeqCst);
     state.web_host.running.store(false, Ordering::SeqCst);
 }
 
@@ -543,7 +604,11 @@ struct WebRouterState {
 }
 
 fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
-    let router_state = WebRouterState { app, dist_dir };
+    let canon_dist = dist_dir.and_then(|d| std::fs::canonicalize(d).ok());
+    let router_state = WebRouterState {
+        app,
+        dist_dir: canon_dist,
+    };
     Router::new()
         .route("/api/health", get(api_health))
         .route("/api/auth/login", post(api_login))
@@ -605,9 +670,39 @@ struct LoginBody {
     passcode: String,
 }
 
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|proto| {
+            proto
+                .split(',')
+                .next()
+                .map(str::trim)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+        })
+}
+
+fn build_session_cookie_header(value: &str, max_age_zero: bool, secure: bool) -> String {
+    let mut parts = vec![
+        format!("{SESSION_COOKIE_NAME}={value}"),
+        "HttpOnly".to_string(),
+        "SameSite=Lax".to_string(),
+        "Path=/".to_string(),
+    ];
+    if max_age_zero {
+        parts.push("Max-Age=0".to_string());
+    }
+    if secure {
+        parts.push("Secure".to_string());
+    }
+    parts.join("; ")
+}
+
 async fn api_login(
     State(st): State<WebRouterState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Response {
     let app_state = st.app.state::<AppState>();
@@ -631,7 +726,7 @@ async fn api_login(
 
     app_state.web_host.clear_auth_failures(ip);
     let token = app_state.web_host.create_session();
-    let cookie = format!("{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/");
+    let cookie = build_session_cookie_header(&token, false, is_https_request(&headers));
 
     let mut resp = Json(serde_json::json!({ "authenticated": true })).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
@@ -640,8 +735,10 @@ async fn api_login(
     resp
 }
 
-async fn api_logout() -> Response {
-    let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+async fn api_logout(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    let app_state = st.app.state::<AppState>();
+    app_state.web_host.revoke_session_headers(&headers);
+    let cookie = build_session_cookie_header("", true, is_https_request(&headers));
     let mut resp = Json(serde_json::json!({ "authenticated": false })).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -723,12 +820,12 @@ struct GoogleCallbackQuery {
     error: Option<String>,
 }
 
-async fn api_google_callback(
-    State(st): State<WebRouterState>,
-    Query(q): Query<GoogleCallbackQuery>,
-) -> Html<String> {
+async fn handle_google_oauth_callback(app: &AppHandle, q: GoogleCallbackQuery) -> Html<String> {
     if let Some(err) = q.error {
-        return Html(oauth_result_html(false, &format!("Google authorization canceled or denied: {err}")));
+        return Html(oauth_result_html(
+            false,
+            &format!("Google authorization canceled or denied: {err}"),
+        ));
     }
     let Some(code) = q.code else {
         return Html(oauth_result_html(false, "Missing authorization code."));
@@ -737,14 +834,23 @@ async fn api_google_callback(
         return Html(oauth_result_html(false, "Missing OAuth state parameter."));
     };
 
-    let app_state = st.app.state::<AppState>();
-    match finish_google_oauth_callback(&st.app, &app_state, &oauth_state, &code).await {
+    let app_state = app.state::<AppState>();
+    match finish_google_oauth_callback(app, &app_state, &oauth_state, &code).await {
         Ok(channel_name) => Html(oauth_result_html(
             true,
-            &format!("Connected to YouTube channel '{channel_name}'. You can close this tab and return to YTM-Deck."),
+            &format!(
+                "Connected to YouTube channel '{channel_name}'. You can close this tab and return to YTM-Deck."
+            ),
         )),
         Err(err) => Html(oauth_result_html(false, &err)),
     }
+}
+
+async fn api_google_callback(
+    State(st): State<WebRouterState>,
+    Query(q): Query<GoogleCallbackQuery>,
+) -> Html<String> {
+    handle_google_oauth_callback(&st.app, q).await
 }
 
 async fn api_google_disconnect(
@@ -755,17 +861,7 @@ async fn api_google_disconnect(
         return r;
     }
     let app_state = st.app.state::<AppState>();
-    let mut secrets = app_state.storage.load_secrets();
-    secrets.google_access_token.clear();
-    secrets.google_refresh_token.clear();
-    secrets.google_token_expires_at = None;
-    secrets.google_needs_reconnect = false;
-    secrets.google_last_error = None;
-    secrets.google_channel = None;
-    let _ = app_state.storage.save_secrets(&secrets);
-    let status = ytm_deck_core::get_google_auth_status(&app_state.storage);
-    let _ = st.app.emit("google-auth-updated", &status);
-    Json(status).into_response()
+    Json(crate::disconnect_google(&st.app, &app_state)).into_response()
 }
 
 async fn api_resolve(
@@ -843,11 +939,12 @@ async fn api_job_events(
         return r;
     }
     let app_state = st.app.state::<AppState>();
-    let rx = {
+    let sub = {
         let map = app_state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&job_id).map(|tx| tx.subscribe())
+        map.get(&job_id)
+            .map(|ch| (ch.tx.subscribe(), ch.terminal.clone()))
     };
-    let Some(rx) = rx else {
+    let Some((mut rx, terminal)) = sub else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Job not found or already closed" })),
@@ -855,14 +952,37 @@ async fn api_job_events(
             .into_response();
     };
 
-    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(ev) => {
-            let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-            Some(Ok::<Event, Infallible>(Event::default().data(payload)))
-        }
-        Err(_) => None,
-    });
+    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(256);
+    if let Some(term_ev) = terminal {
+        let payload = serde_json::to_string(&term_ev).unwrap_or_else(|_| "{}".to_string());
+        let _ = sse_tx.try_send(Ok(Event::default().data(payload)));
+    } else {
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let is_terminal = matches!(
+                            ev,
+                            ytm_deck_core::models::JobEvent::Complete { .. }
+                                | ytm_deck_core::models::JobEvent::Error { .. }
+                        );
+                        let payload =
+                            serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                        if sse_tx.send(Ok(Event::default().data(payload))).await.is_err() {
+                            break;
+                        }
+                        if is_terminal {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
 
+    let stream = ReceiverStream::new(sse_rx);
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
         .into_response()
@@ -1036,6 +1156,23 @@ async fn api_clear_match_cache(State(st): State<WebRouterState>, headers: Header
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
+fn resolve_safe_asset_path(canon_dist: &Path, req_path: &str) -> Option<PathBuf> {
+    if req_path.is_empty() || req_path.contains('\\') {
+        return None;
+    }
+    let rel = Path::new(req_path);
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let candidate = canon_dist.join(rel);
+    let canon_candidate = std::fs::canonicalize(candidate).ok()?;
+    if canon_candidate.starts_with(canon_dist) {
+        Some(canon_candidate)
+    } else {
+        None
+    }
+}
+
 async fn spa_fallback(State(st): State<WebRouterState>, uri: Uri) -> Response {
     let Some(dist_dir) = st.dist_dir.as_ref() else {
         return (
@@ -1046,11 +1183,13 @@ async fn spa_fallback(State(st): State<WebRouterState>, uri: Uri) -> Response {
     };
 
     let req_path = uri.path().trim_start_matches('/');
-    if !req_path.is_empty() && !req_path.contains("..") {
-        let candidate = dist_dir.join(req_path);
-        if candidate.is_file() {
-            if let Ok(bytes) = fs::read(&candidate) {
-                let mime = guess_mime(&candidate);
+    if let Some(safe_path) = resolve_safe_asset_path(dist_dir, req_path) {
+        if tokio::fs::metadata(&safe_path)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
+            if let Ok(bytes) = tokio::fs::read(&safe_path).await {
+                let mime = guess_mime(&safe_path);
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, mime)
@@ -1061,7 +1200,7 @@ async fn spa_fallback(State(st): State<WebRouterState>, uri: Uri) -> Response {
     }
 
     let index_path = dist_dir.join("index.html");
-    match fs::read(&index_path) {
+    match tokio::fs::read(&index_path).await {
         Ok(bytes) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -1090,6 +1229,23 @@ pub async fn ensure_loopback_oauth_listener(app: AppHandle, port: u16) -> Result
     if state.web_host.is_running() {
         return Ok(());
     }
+
+    let mut oauth_guard = state.web_host.oauth_listener.lock().await;
+    if let Some(existing) = oauth_guard.as_ref() {
+        if existing.port == port && !existing.join_handle.is_finished() {
+            return Ok(());
+        }
+    }
+    if let Some(mut prev) = oauth_guard.take() {
+        let _ = prev.shutdown_tx.send(());
+        if tokio::time::timeout(Duration::from_secs(1), &mut prev.join_handle)
+            .await
+            .is_err()
+        {
+            prev.join_handle.abort();
+        }
+    }
+
     let addr: SocketAddr = format!("127.0.0.1:{port}")
         .parse()
         .map_err(|e| format!("Invalid loopback address: {e}"))?;
@@ -1107,39 +1263,34 @@ pub async fn ensure_loopback_oauth_listener(app: AppHandle, port: u16) -> Result
             let app_inner = app_clone.clone();
             let tx_slot = done_tx_slot.clone();
             async move {
-                let html = if let Some(err) = q.error {
-                    oauth_result_html(false, &format!("Authorization denied: {err}"))
-                } else if let (Some(code), Some(oauth_state)) = (q.code, q.state) {
-                    let st = app_inner.state::<AppState>();
-                    match finish_google_oauth_callback(&app_inner, &st, &oauth_state, &code).await {
-                        Ok(ch) => oauth_result_html(
-                            true,
-                            &format!("Connected to '{ch}'. You can close this browser tab and return to YTM-Deck."),
-                        ),
-                        Err(e) => oauth_result_html(false, &e),
-                    }
-                } else {
-                    oauth_result_html(false, "Missing OAuth parameters.")
-                };
+                let html = handle_google_oauth_callback(&app_inner, q).await;
                 if let Some(tx) = tx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = tx.send(());
                 }
-                Html(html)
+                html
             }
         }),
     );
 
-    tokio::spawn(async move {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let join_handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 tokio::select! {
                     _ = done_rx => {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
+                    _ = shutdown_rx => {}
                     _ = tokio::time::sleep(Duration::from_secs(300)) => {}
                 }
             })
             .await;
+    });
+
+    *oauth_guard = Some(OAuthListenerHandle {
+        port,
+        shutdown_tx,
+        join_handle,
     });
 
     Ok(())
@@ -1204,5 +1355,47 @@ mod tests {
         assert!(!ctrl.check_rate_limit(ip));
         ctrl.clear_auth_failures(ip);
         assert!(ctrl.check_rate_limit(ip));
+    }
+
+    #[test]
+    fn session_revoke_and_https_cookie_helper_work() {
+        let ctrl = WebHostController::new();
+        let token = ctrl.create_session();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={token}")).unwrap(),
+        );
+        assert!(ctrl.verify_session_headers(&headers));
+        ctrl.revoke_session_headers(&headers);
+        assert!(!ctrl.verify_session_headers(&headers));
+
+        let plain = build_session_cookie_header("abc", false, false);
+        assert!(!plain.contains("Secure"));
+        let mut https_headers = HeaderMap::new();
+        https_headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(is_https_request(&https_headers));
+        let secure = build_session_cookie_header("abc", false, is_https_request(&https_headers));
+        assert!(secure.contains("; Secure"));
+    }
+
+    #[test]
+    fn resolve_safe_asset_path_blocks_traversal_and_windows_drive_paths() {
+        let base = std::env::temp_dir().join(format!("ytm-deck-dist-{}", uuid::Uuid::new_v4()));
+        let assets = base.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let app_js = assets.join("app.js");
+        std::fs::write(&app_js, "console.log('ok');").unwrap();
+
+        let canon_base = std::fs::canonicalize(&base).unwrap();
+        assert!(resolve_safe_asset_path(&canon_base, "assets/app.js").is_some());
+        assert!(resolve_safe_asset_path(&canon_base, "").is_none());
+        assert!(resolve_safe_asset_path(&canon_base, "../secret.json").is_none());
+        assert!(resolve_safe_asset_path(&canon_base, "assets/../../secret.json").is_none());
+        assert!(resolve_safe_asset_path(&canon_base, "C:/Windows/win.ini").is_none());
+        assert!(resolve_safe_asset_path(&canon_base, r"\Windows\win.ini").is_none());
+        assert!(resolve_safe_asset_path(&canon_base, r"assets\app.js").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

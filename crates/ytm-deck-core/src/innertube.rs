@@ -301,14 +301,17 @@ pub fn parse_duration_text(raw: &str) -> Option<u32> {
         let m: u32 = parts[0].parse().ok()?;
         let s: u32 = parts[1].parse().ok()?;
         if s < 60 {
-            return Some(m * 60 + s);
+            return m.checked_mul(60)?.checked_add(s);
         }
     } else if parts.len() == 3 {
         let h: u32 = parts[0].parse().ok()?;
         let m: u32 = parts[1].parse().ok()?;
         let s: u32 = parts[2].parse().ok()?;
         if m < 60 && s < 60 {
-            return Some(h * 3600 + m * 60 + s);
+            return h
+                .checked_mul(3600)?
+                .checked_add(m.checked_mul(60)?)?
+                .checked_add(s);
         }
     }
     None
@@ -465,5 +468,13 @@ mod tests {
 
         assert_eq!(parsed[1].video_id, "omv_vid_2");
         assert_eq!(parsed[1].music_video_type, MusicVideoType::Omv);
+    }
+
+    #[test]
+    fn parse_duration_text_handles_overflow_without_panicking() {
+        assert_eq!(parse_duration_text("3:45"), Some(225));
+        assert_eq!(parse_duration_text("1:02:03"), Some(3723));
+        assert_eq!(parse_duration_text("99999999:00"), None);
+        assert_eq!(parse_duration_text("9999999:00:00"), None);
     }
 }

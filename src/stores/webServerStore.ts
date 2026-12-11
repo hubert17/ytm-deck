@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { isTauriRuntime } from '@/services/platform.ts';
 
 export type TunnelMode = 'external' | 'managedToken' | 'quickTunnel';
@@ -77,6 +77,7 @@ export const useWebServerStore = defineStore('webServer', () => {
   const loading = ref(false);
   const error = ref<string | null>(null);
   let listenerBound = false;
+  let unlistenStatus: UnlistenFn | null = null;
 
   async function refresh() {
     if (!isTauriRuntime()) return;
@@ -93,10 +94,18 @@ export const useWebServerStore = defineStore('webServer', () => {
     await refresh();
     if (!listenerBound) {
       listenerBound = true;
-      await listen<WebServerStatus>('web-server-status-changed', (ev) => {
+      unlistenStatus = await listen<WebServerStatus>('web-server-status-changed', (ev) => {
         status.value = ev.payload;
       });
     }
+  }
+
+  if (import.meta.hot) {
+    import.meta.hot.dispose(() => {
+      unlistenStatus?.();
+      unlistenStatus = null;
+      listenerBound = false;
+    });
   }
 
   async function startServer(config: {

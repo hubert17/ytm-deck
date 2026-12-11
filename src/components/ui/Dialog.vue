@@ -33,7 +33,8 @@ const emit = defineEmits<{
           <DialogTitle class="text-base font-semibold">{{ title }}</DialogTitle>
           <button
             type="button"
-            class="rounded-lg p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)] cursor-pointer"
+            aria-label="Close dialog"
+            class="rounded-lg p-1.5 text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 cursor-pointer"
             @click="emit('update:open', false)"
           >
             <X class="h-4 w-4" />

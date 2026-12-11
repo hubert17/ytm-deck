@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import {
   Check,
   Copy,
+  CopyCheck,
   ExternalLink,
+  Loader2,
   Music2,
   RefreshCw,
   Rocket,
@@ -18,6 +20,7 @@ import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
 import { openExternalUrl, type ResolvedTrackRow } from '@/services/platform.ts';
 import { estimatePublishQuota, formatDuration } from '@/utils/parserPreview.ts';
+import { useTransientFlag } from '@/utils/useTransientFlag.ts';
 
 const gen = useGeneratorStore();
 const playlistStore = usePlaylistStore();
@@ -26,8 +29,23 @@ const authStore = useAuthStore();
 const filterTab = ref<'all' | 'matched' | 'skipped' | 'duplicates'>('all');
 const editingLine = ref<number | null>(null);
 const editText = ref('');
+const editInputRef = ref<HTMLInputElement | null>(null);
 const retryingLine = ref<number | null>(null);
-const copiedSkipped = ref(false);
+const { active: copiedSkipped, trigger: triggerCopiedSkipped } = useTransientFlag(1800);
+
+const filterTabs = computed(
+  () =>
+    [
+      { key: 'all', label: `All (${gen.rowCounts.total})` },
+      { key: 'matched', label: `Matched (${gen.rowCounts.matched})` },
+      { key: 'skipped', label: `Skipped (${gen.rowCounts.skipped})` },
+      { key: 'duplicates', label: `Duplicates (${gen.rowCounts.duplicate})` },
+    ] as const
+);
+
+const allMatchedSelected = computed(
+  () => gen.rowCounts.matched > 0 && gen.rowCounts.includedMatched === gen.rowCounts.matched
+);
 
 const filteredRows = computed(() => {
   if (filterTab.value === 'matched') {
@@ -45,7 +63,7 @@ const filteredRows = computed(() => {
 const estimatedPublishUnits = computed(() =>
   estimatePublishQuota(
     gen.mode === 'new',
-    gen.includedMatchedRows.length,
+    gen.rowCounts.includedMatched,
     false,
     gen.appendPlaylistItemCount
   )
@@ -55,9 +73,11 @@ const exceedsQuota = computed(
   () => estimatedPublishUnits.value > playlistStore.quota.remainingUnits
 );
 
-function startEditRow(row: ResolvedTrackRow) {
+async function startEditRow(row: ResolvedTrackRow) {
   editingLine.value = row.lineNumber;
   editText.value = row.raw;
+  await nextTick();
+  editInputRef.value?.focus();
 }
 
 async function submitRetry(row: ResolvedTrackRow) {
@@ -66,6 +86,8 @@ async function submitRetry(row: ResolvedTrackRow) {
   try {
     await gen.retrySingleLine(row.lineNumber, editText.value.trim());
     editingLine.value = null;
+  } catch (e) {
+    gen.actionError = e instanceof Error ? e.message : String(e);
   } finally {
     retryingLine.value = null;
   }
@@ -75,10 +97,7 @@ async function copySkippedList() {
   const text = gen.skippedRows.map((r) => r.raw).join('\n');
   if (!text) return;
   await navigator.clipboard.writeText(text);
-  copiedSkipped.value = true;
-  setTimeout(() => {
-    copiedSkipped.value = false;
-  }, 1800);
+  triggerCopiedSkipped();
 }
 </script>
 
@@ -97,13 +116,13 @@ async function copySkippedList() {
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        <Badge tone="success">Matched: {{ gen.includedMatchedRows.length }}</Badge>
-        <Badge tone="danger">Skipped: {{ gen.skippedRows.length }}</Badge>
-        <Badge v-if="gen.duplicateInPlaylistRows.length > 0" tone="warning">
-          Already in Playlist: {{ gen.duplicateInPlaylistRows.length }}
+        <Badge tone="success">Matched: {{ gen.rowCounts.includedMatched }}</Badge>
+        <Badge tone="danger">Skipped: {{ gen.rowCounts.skipped }}</Badge>
+        <Badge v-if="gen.rowCounts.duplicate > 0" tone="warning">
+          Already in Playlist: {{ gen.rowCounts.duplicate }}
         </Badge>
         <Button
-          v-if="gen.skippedRows.length > 0"
+          v-if="gen.rowCounts.skipped > 0"
           variant="outline"
           size="sm"
           @click="copySkippedList"
@@ -121,43 +140,64 @@ async function copySkippedList() {
       :max="Math.max(1, gen.resolveProgressTotal)"
     />
 
-    <!-- Filter Chips -->
-    <div class="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] pb-3">
-      <button
-        v-for="tab in [
-          { key: 'all', label: `All (${gen.resolvedRows.length})` },
-          { key: 'matched', label: `Matched (${gen.resolvedRows.filter((r) => r.status === 'matched').length})` },
-          { key: 'skipped', label: `Skipped (${gen.skippedRows.length})` },
-          { key: 'duplicates', label: `Duplicates (${gen.duplicateInPlaylistRows.length})` },
-        ] as const"
-        :key="tab.key"
-        type="button"
-        :class="[
-          'rounded-lg px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
-          filterTab === tab.key
-            ? 'bg-[var(--primary)] text-white'
-            : 'bg-[var(--muted)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
-        ]"
-        @click="filterTab = tab.key"
+    <!-- Filter Chips & Bulk Selection -->
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          v-for="tab in filterTabs"
+          :key="tab.key"
+          type="button"
+          :class="[
+            'rounded-lg px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 cursor-pointer',
+            filterTab === tab.key
+              ? 'bg-[var(--primary)] text-white'
+              : 'bg-[var(--muted)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+          ]"
+          @click="filterTab = tab.key"
+        >
+          {{ tab.label }}
+        </button>
+      </div>
+
+      <Button
+        v-if="gen.rowCounts.matched > 0"
+        variant="ghost"
+        size="sm"
+        @click="gen.setAllMatchedIncluded(!allMatchedSelected)"
       >
-        {{ tab.label }}
-      </button>
+        {{ allMatchedSelected ? 'Deselect All' : 'Select All' }}
+      </Button>
     </div>
 
     <!-- Track Rows -->
-    <div class="divide-y divide-[var(--border)] max-h-[480px] overflow-y-auto">
+    <div
+      v-if="filteredRows.length === 0"
+      class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-5 text-center text-xs text-[var(--muted-foreground)]"
+    >
+      No tracks in this filter category.
+    </div>
+
+    <div v-else class="divide-y divide-[var(--border)] max-h-[480px] overflow-y-auto">
       <div
         v-for="row in filteredRows"
-        :key="`${row.lineNumber}-${row.raw}`"
-        class="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between"
+        :key="row.lineNumber"
+        :class="[
+          'flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between transition-opacity',
+          row.status === 'matched' && !row.included && 'opacity-60',
+        ]"
       >
         <div class="flex items-start gap-3 min-w-0">
           <input
             v-if="row.status === 'matched'"
             type="checkbox"
             :checked="row.included"
+            :aria-label="`Include ${row.selected?.title || row.raw}`"
             class="mt-1.5 h-4 w-4 accent-rose-600 cursor-pointer"
             @change="gen.toggleRowIncluded(row.lineNumber)"
+          />
+          <CopyCheck
+            v-else-if="row.status === 'duplicateInPlaylist'"
+            class="mt-1 h-4 w-4 shrink-0 text-amber-500"
           />
           <XCircle v-else class="mt-1 h-4 w-4 shrink-0 text-red-500" />
 
@@ -165,6 +205,8 @@ async function copySkippedList() {
             v-if="row.selected?.thumbnailUrl"
             :src="row.selected.thumbnailUrl"
             alt="Album art"
+            loading="lazy"
+            decoding="async"
             class="h-11 w-11 shrink-0 rounded-lg object-cover border border-[var(--border)]"
           />
           <div
@@ -193,7 +235,10 @@ async function copySkippedList() {
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
-                <Badge tone="accent">ATV Studio</Badge>
+                <Badge v-if="row.status === 'duplicateInPlaylist'" tone="warning">
+                  Already in Playlist
+                </Badge>
+                <Badge v-else tone="accent">ATV Studio</Badge>
                 <Badge v-if="row.selected.isTopicChannel" tone="neutral">Topic Channel</Badge>
                 <Badge v-if="row.selected.autoGeneratedVerified === true" tone="success">
                   <ShieldCheck class="h-3 w-3" />
@@ -216,21 +261,24 @@ async function copySkippedList() {
             </template>
 
             <!-- Inline edit form for skipped lines -->
-            <div v-if="editingLine === row.lineNumber" class="mt-2 flex items-center gap-2">
+            <div v-if="editingLine === row.lineNumber" class="mt-2 flex flex-wrap items-center gap-2">
               <input
+                ref="editInputRef"
                 v-model="editText"
                 type="text"
-                class="w-72 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2.5 py-1 text-xs"
+                aria-label="Edit track line"
+                class="w-72 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
                 placeholder="Artist - Title"
                 @keyup.enter="submitRetry(row)"
+                @keyup.escape="editingLine = null"
               />
               <Button
                 size="sm"
                 :disabled="retryingLine === row.lineNumber"
                 @click="submitRetry(row)"
               >
-                <RefreshCw class="h-3 w-3" />
-                Retry
+                <RefreshCw :class="['h-3 w-3', retryingLine === row.lineNumber && 'animate-spin']" />
+                {{ retryingLine === row.lineNumber ? 'Retrying...' : 'Retry' }}
               </Button>
               <Button variant="ghost" size="sm" @click="editingLine = null">Cancel</Button>
             </div>
@@ -242,7 +290,8 @@ async function copySkippedList() {
           <select
             v-if="row.selected && row.alternatives.length > 0"
             :value="row.selected.videoId"
-            class="max-w-52 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs"
+            aria-label="Select alternative match"
+            class="max-w-52 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             @change="gen.swapCandidate(row.lineNumber, ($event.target as HTMLSelectElement).value)"
           >
             <option :value="row.selected.videoId">
@@ -272,16 +321,16 @@ async function copySkippedList() {
     <!-- Publish Bar -->
     <div
       v-if="!gen.resolving && gen.resolvedRows.length > 0"
-      class="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--muted)]/60 p-4 sm:flex-row sm:items-center sm:justify-between"
+      class="sticky bottom-3 z-20 flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-md p-4 shadow-md sm:flex-row sm:items-center sm:justify-between"
     >
       <div class="space-y-1 text-xs">
         <div>
           Ready to publish
-          <span class="font-semibold">{{ gen.includedMatchedRows.length }}</span> tracks ·
+          <span class="font-semibold">{{ gen.rowCounts.includedMatched }}</span> tracks ·
           Estimated API cost:
           <span class="font-semibold">{{ estimatedPublishUnits.toLocaleString() }} units</span>
         </div>
-        <div v-if="exceedsQuota" class="font-medium text-amber-600 dark:text-amber-400">
+        <div v-if="exceedsQuota" class="font-medium text-amber-700 dark:text-amber-300">
           Warning: Exceeds remaining daily quota ({{ playlistStore.quota.remainingUnits.toLocaleString() }} units). Remaining tracks will be saved in History for resume.
         </div>
         <div v-if="!authStore.status.connected" class="font-medium text-rose-600 dark:text-rose-400">
@@ -291,10 +340,11 @@ async function copySkippedList() {
 
       <Button
         size="lg"
-        :disabled="gen.publishing || gen.includedMatchedRows.length === 0 || !authStore.status.connected"
+        :disabled="gen.publishing || gen.rowCounts.includedMatched === 0 || !authStore.status.connected"
         @click="gen.publishNow"
       >
-        <Rocket class="h-4 w-4" />
+        <Loader2 v-if="gen.publishing" class="h-4 w-4 animate-spin" />
+        <Rocket v-else class="h-4 w-4" />
         {{
           gen.publishing
             ? `Publishing (${gen.publishProgressCompleted}/${gen.publishProgressTotal})...`

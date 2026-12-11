@@ -1,6 +1,6 @@
 use crate::models::{
-    AppSettings, DraftPlaylist, MatchCacheEntry, MatchCacheFile, QuotaLedger, QuotaSnapshot,
-    RunHistoryEntry, SecretsData,
+    AppSettings, DraftPlaylist, MatchCacheFile, QuotaLedger, QuotaSnapshot, RunHistoryEntry,
+    SecretsData,
 };
 use crate::quota::{normalize_ledger_for_today, snapshot_from_ledger};
 use serde::de::DeserializeOwned;
@@ -84,7 +84,7 @@ impl AppStorage {
     fn write_json_atomic<T: Serialize>(&self, filename: &str, value: &T, restricted: bool) -> std::io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(filename);
-        let tmp_path = self.dir.join(format!("{filename}.tmp"));
+        let tmp_path = self.dir.join(format!("{filename}.{}.tmp", uuid::Uuid::new_v4()));
         let json = serde_json::to_string_pretty(value)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs::write(&tmp_path, json.as_bytes())?;
@@ -119,8 +119,7 @@ impl AppStorage {
     }
 
     pub fn save_drafts(&self, drafts: &[DraftPlaylist]) -> std::io::Result<()> {
-        let vec = drafts.to_vec();
-        self.write_json_atomic("drafts.json", &vec, false)
+        self.write_json_atomic("drafts.json", &drafts, false)
     }
 
     pub fn upsert_draft(&self, draft: DraftPlaylist) -> std::io::Result<Vec<DraftPlaylist>> {
@@ -146,8 +145,7 @@ impl AppStorage {
     }
 
     pub fn save_history(&self, entries: &[RunHistoryEntry]) -> std::io::Result<()> {
-        let vec = entries.to_vec();
-        self.write_json_atomic("history.json", &vec, false)
+        self.write_json_atomic("history.json", &entries, false)
     }
 
     pub fn upsert_history(&self, entry: RunHistoryEntry) -> std::io::Result<Vec<RunHistoryEntry>> {
@@ -175,13 +173,21 @@ impl AppStorage {
         snapshot_from_ledger(&ledger, settings.daily_quota_limit)
     }
 
-    pub fn add_quota_units(&self, units: u32) -> QuotaSnapshot {
-        let settings = self.load_settings();
+    pub fn record_quota_units(&self, units: u32) {
+        if units == 0 {
+            return;
+        }
+        static QUOTA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ledger: QuotaLedger = self.read_json_or_default("quota.json");
         normalize_ledger_for_today(&mut ledger);
         ledger.used_units = ledger.used_units.saturating_add(units);
         let _ = self.write_json_atomic("quota.json", &ledger, false);
-        snapshot_from_ledger(&ledger, settings.daily_quota_limit)
+    }
+
+    pub fn add_quota_units(&self, units: u32) -> QuotaSnapshot {
+        self.record_quota_units(units);
+        self.load_quota_snapshot()
     }
 
     pub fn load_match_cache(&self) -> MatchCacheFile {
@@ -197,11 +203,6 @@ impl AppStorage {
         self.write_json_atomic("match-cache.json", cache, false)
     }
 
-    pub fn get_cached_match(&self, normalized_key: &str) -> Option<MatchCacheEntry> {
-        let cache = self.load_match_cache();
-        cache.entries.get(normalized_key).cloned()
-    }
-
     pub fn clear_match_cache(&self) -> std::io::Result<()> {
         self.save_match_cache(&MatchCacheFile::default())
     }
@@ -210,7 +211,7 @@ impl AppStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{MusicVideoType, TrackCandidate};
+    use crate::models::{MatchCacheEntry, MusicVideoType, TrackCandidate};
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
@@ -298,6 +299,30 @@ mod tests {
         assert!(loaded.entries.contains_key("fresh|song"));
         assert!(!loaded.entries.contains_key("stale|song"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_add_quota_units_is_lossless() {
+        let dir = temp_test_dir("quota-concurrent");
+        let store = std::sync::Arc::new(AppStorage::new(dir.clone()));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let s = store.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        s.add_quota_units(1);
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(store.load_quota_snapshot().used_units, 400);
         let _ = fs::remove_dir_all(&dir);
     }
 }

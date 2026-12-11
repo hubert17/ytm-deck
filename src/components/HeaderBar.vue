@@ -53,11 +53,11 @@ const webBadgeLabel = computed(() => {
   return `Web :${st.port}`;
 });
 
-const webBadgeTone = computed<'success' | 'accent' | 'neutral'>(() => {
+const webBadgeDotClass = computed(() => {
   const st = webStore.status;
-  if (!st?.running) return 'neutral';
-  if (st.tunnel.status === 'connected') return 'success';
-  return 'accent';
+  if (!st?.running) return 'bg-[var(--muted-foreground)]/60';
+  if (st.tunnel.status === 'connected') return 'bg-emerald-500';
+  return 'bg-rose-500';
 });
 </script>
 
@@ -134,7 +134,8 @@ const webBadgeTone = computed<'success' | 'accent' | 'neutral'>(() => {
 
         <button
           type="button"
-          class="cursor-pointer"
+          aria-label="Google connection settings"
+          class="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 cursor-pointer"
           @click="emit('openSettings')"
         >
           <Badge v-if="authStore.status.needsReconnect" tone="warning">
@@ -157,13 +158,15 @@ const webBadgeTone = computed<'success' | 'accent' | 'neutral'>(() => {
           @click="emit('openWebServer')"
         >
           <Globe class="h-3.5 w-3.5" />
-          <Badge :tone="webBadgeTone">{{ webBadgeLabel }}</Badge>
+          <span :class="['h-2 w-2 rounded-full', webBadgeDotClass]" />
+          <span>{{ webBadgeLabel }}</span>
         </Button>
 
         <Button
           variant="ghost"
           size="icon"
           :title="`Theme: ${themePref}`"
+          :aria-label="`Switch theme (current: ${themePref})`"
           @click="emit('cycleTheme')"
         >
           <Sun v-if="themePref === 'light'" class="h-4 w-4" />
@@ -171,7 +174,7 @@ const webBadgeTone = computed<'success' | 'accent' | 'neutral'>(() => {
           <Monitor v-else class="h-4 w-4" />
         </Button>
 
-        <Button variant="ghost" size="icon" title="Settings" @click="emit('openSettings')">
+        <Button variant="ghost" size="icon" title="Settings" aria-label="Open settings" @click="emit('openSettings')">
           <Settings class="h-4 w-4" />
         </Button>
       </div>

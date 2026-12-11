@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { listen } from '@tauri-apps/api/event';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   getTransport,
   isTauriRuntime,
@@ -23,6 +23,15 @@ export const useAuthStore = defineStore('auth', () => {
   const loading = ref(false);
   const error = ref<string | null>(null);
   let listenerBound = false;
+  let unlistenAuth: UnlistenFn | null = null;
+  let pollGen = 0;
+
+  function cancelConnectPoll() {
+    pollGen += 1;
+    if (loading.value) {
+      loading.value = false;
+    }
+  }
 
   async function refreshStatus() {
     try {
@@ -55,14 +64,25 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function connectGoogle() {
+    const myGen = ++pollGen;
     loading.value = true;
     error.value = null;
+    const onFocus = () => {
+      if (myGen === pollGen) {
+        void refreshStatus();
+      }
+    };
+    if (!isTauriRuntime() && typeof window !== 'undefined') {
+      window.addEventListener('focus', onFocus);
+    }
     try {
       await getTransport().startGoogleOAuth();
       // Poll briefly in web mode if browser tab finishes callback
       if (!isTauriRuntime()) {
         for (let i = 0; i < 30; i += 1) {
+          if (myGen !== pollGen) break;
           await new Promise((r) => setTimeout(r, 2000));
+          if (myGen !== pollGen) break;
           await refreshStatus();
           if (status.value.connected) break;
         }
@@ -70,32 +90,57 @@ export const useAuthStore = defineStore('auth', () => {
     } catch (e) {
       error.value = e instanceof Error ? e.message : String(e);
     } finally {
-      loading.value = false;
+      if (!isTauriRuntime() && typeof window !== 'undefined') {
+        window.removeEventListener('focus', onFocus);
+      }
+      if (myGen === pollGen) {
+        loading.value = false;
+      }
     }
   }
 
   async function disconnectGoogle() {
     loading.value = true;
+    error.value = null;
     try {
       status.value = await getTransport().disconnectGoogle();
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : String(e);
     } finally {
       loading.value = false;
     }
   }
 
   async function clearMatchCache() {
-    await getTransport().clearMatchCache();
-    await loadSettings();
+    loading.value = true;
+    error.value = null;
+    try {
+      await getTransport().clearMatchCache();
+      await loadSettings();
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : String(e);
+    } finally {
+      loading.value = false;
+    }
   }
 
   async function init() {
     await Promise.all([refreshStatus(), loadSettings()]);
     if (isTauriRuntime() && !listenerBound) {
       listenerBound = true;
-      await listen<GoogleAuthStatus>('google-auth-updated', (ev) => {
+      unlistenAuth = await listen<GoogleAuthStatus>('google-auth-updated', (ev) => {
         status.value = ev.payload;
       });
     }
+  }
+
+  if (import.meta.hot) {
+    import.meta.hot.dispose(() => {
+      cancelConnectPoll();
+      unlistenAuth?.();
+      unlistenAuth = null;
+      listenerBound = false;
+    });
   }
 
   return {
@@ -108,6 +153,7 @@ export const useAuthStore = defineStore('auth', () => {
     loadSettings,
     saveSettings,
     connectGoogle,
+    cancelConnectPoll,
     disconnectGoogle,
     clearMatchCache,
   };

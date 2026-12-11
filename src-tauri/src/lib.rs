@@ -36,13 +36,18 @@ pub struct PendingOAuthSession {
     pub created_at: i64,
 }
 
+pub struct JobChannel {
+    pub tx: broadcast::Sender<JobEvent>,
+    pub terminal: Option<JobEvent>,
+}
+
 pub struct AppState {
     pub storage: AppStorage,
     pub innertube: InnerTubeClient,
     pub youtube: YouTubeApiClient,
     pub tunnel: TunnelManager,
     pub web_host: WebHostController,
-    pub jobs: Arc<Mutex<HashMap<String, broadcast::Sender<JobEvent>>>>,
+    pub jobs: Arc<Mutex<HashMap<String, JobChannel>>>,
     pub pending_oauth: Arc<Mutex<HashMap<String, PendingOAuthSession>>>,
     pub is_quitting: AtomicBool,
 }
@@ -155,7 +160,9 @@ pub(crate) async fn finish_google_oauth_callback(
     code: &str,
 ) -> Result<String, String> {
     let pending = {
+        let now = now_epoch_secs();
         let mut map = state.pending_oauth.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| now - v.created_at < 600);
         map.remove(oauth_state)
     }
     .ok_or_else(|| "OAuth state expired or invalid. Please try connecting again.".to_string())?;
@@ -199,6 +206,20 @@ pub(crate) async fn finish_google_oauth_callback(
     Ok(channel.title)
 }
 
+pub(crate) fn disconnect_google(app: &AppHandle, state: &AppState) -> GoogleAuthStatus {
+    let mut secrets = state.storage.load_secrets();
+    secrets.google_access_token.clear();
+    secrets.google_refresh_token.clear();
+    secrets.google_token_expires_at = None;
+    secrets.google_needs_reconnect = false;
+    secrets.google_last_error = None;
+    secrets.google_channel = None;
+    let _ = state.storage.save_secrets(&secrets);
+    let status = ytm_deck_core::get_google_auth_status(&state.storage);
+    let _ = app.emit("google-auth-updated", &status);
+    status
+}
+
 pub(crate) async fn fetch_my_playlists(
     state: &AppState,
 ) -> Result<Vec<YouTubePlaylistSummary>, String> {
@@ -210,7 +231,7 @@ pub(crate) async fn fetch_my_playlists(
         .list_my_playlists(&token)
         .await
         .map_err(|e| e.to_string())?;
-    state.storage.add_quota_units(quota_used);
+    state.storage.record_quota_units(quota_used);
     Ok(playlists)
 }
 
@@ -226,18 +247,41 @@ pub(crate) async fn fetch_playlist_items(
         .list_playlist_items(&token, playlist_id)
         .await
         .map_err(|e| e.to_string())?;
-    state.storage.add_quota_units(quota_used);
+    state.storage.record_quota_units(quota_used);
     Ok(items)
 }
 
 fn register_job_channel(state: &AppState, job_id: &str) -> broadcast::Sender<JobEvent> {
     let (tx, _) = broadcast::channel(256);
     let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-    jobs.insert(job_id.to_string(), tx.clone());
+    jobs.insert(
+        job_id.to_string(),
+        JobChannel {
+            tx: tx.clone(),
+            terminal: None,
+        },
+    );
     tx
 }
 
-fn cleanup_job_later(jobs: Arc<Mutex<HashMap<String, broadcast::Sender<JobEvent>>>>, job_id: String) {
+fn emit_terminal_job_event(
+    app: &AppHandle,
+    jobs: &Mutex<HashMap<String, JobChannel>>,
+    tx: &broadcast::Sender<JobEvent>,
+    job_id: &str,
+    ev: JobEvent,
+) {
+    {
+        let mut map = jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ch) = map.get_mut(job_id) {
+            ch.terminal = Some(ev.clone());
+        }
+    }
+    let _ = tx.send(ev.clone());
+    let _ = app.emit("job-event", &ev);
+}
+
+fn cleanup_job_later(jobs: Arc<Mutex<HashMap<String, JobChannel>>>, job_id: String) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(120)).await;
         jobs.lock()
@@ -276,8 +320,7 @@ pub(crate) fn spawn_resolve_job(app: AppHandle, req: ResolveRequest) -> String {
             job_id: jid.clone(),
             result: serde_json::to_value(&result).unwrap_or_default(),
         };
-        let _ = tx.send(complete_ev.clone());
-        let _ = app.emit("job-event", &complete_ev);
+        emit_terminal_job_event(&app, &jobs_ref, &tx, &jid, complete_ev);
         cleanup_job_later(jobs_ref, jid);
     });
 
@@ -313,16 +356,14 @@ pub(crate) fn spawn_publish_job(app: AppHandle, req: PublishRequest) -> String {
                     job_id: jid.clone(),
                     result: serde_json::to_value(&result).unwrap_or_default(),
                 };
-                let _ = tx.send(ev.clone());
-                let _ = app.emit("job-event", &ev);
+                emit_terminal_job_event(&app, &jobs_ref, &tx, &jid, ev);
             }
             Err(err) => {
                 let ev = JobEvent::Error {
                     job_id: jid.clone(),
                     message: err.to_string(),
                 };
-                let _ = tx.send(ev.clone());
-                let _ = app.emit("job-event", &ev);
+                emit_terminal_job_event(&app, &jobs_ref, &tx, &jid, ev);
             }
         }
         cleanup_job_later(jobs_ref, jid);
@@ -360,16 +401,14 @@ pub(crate) fn spawn_resume_job(app: AppHandle, run_id: String) -> String {
                     job_id: jid.clone(),
                     result: serde_json::to_value(&result).unwrap_or_default(),
                 };
-                let _ = tx.send(ev.clone());
-                let _ = app.emit("job-event", &ev);
+                emit_terminal_job_event(&app, &jobs_ref, &tx, &jid, ev);
             }
             Err(err) => {
                 let ev = JobEvent::Error {
                     job_id: jid.clone(),
                     message: err.to_string(),
                 };
-                let _ = tx.send(ev.clone());
-                let _ = app.emit("job-event", &ev);
+                emit_terminal_job_event(&app, &jobs_ref, &tx, &jid, ev);
             }
         }
         cleanup_job_later(jobs_ref, jid);
@@ -398,17 +437,7 @@ async fn start_google_oauth_cmd(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 fn disconnect_google_cmd(app: AppHandle, state: tauri::State<'_, AppState>) -> GoogleAuthStatus {
-    let mut secrets = state.storage.load_secrets();
-    secrets.google_access_token.clear();
-    secrets.google_refresh_token.clear();
-    secrets.google_token_expires_at = None;
-    secrets.google_needs_reconnect = false;
-    secrets.google_last_error = None;
-    secrets.google_channel = None;
-    let _ = state.storage.save_secrets(&secrets);
-    let status = ytm_deck_core::get_google_auth_status(&state.storage);
-    let _ = app.emit("google-auth-updated", &status);
-    status
+    disconnect_google(&app, &state)
 }
 
 #[tauri::command]

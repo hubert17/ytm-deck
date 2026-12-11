@@ -102,6 +102,7 @@ type TunnelLogCallback = Arc<dyn Fn(&str, String) + Send + Sync>;
 
 pub struct TunnelManager {
     bin_dir: PathBuf,
+    http_client: reqwest::Client,
     state: Arc<Mutex<TunnelInnerState>>,
     lifecycle_lock: AsyncMutex<()>,
     running: Arc<AsyncMutex<Option<RunningTunnel>>>,
@@ -118,9 +119,15 @@ impl TunnelManager {
         } else {
             TunnelStatus::Stopped
         };
+        let http_client = reqwest::Client::builder()
+            .user_agent(concat!("YTM-Deck/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
 
         let mgr = Self {
             bin_dir,
+            http_client,
             state: Arc::new(Mutex::new(TunnelInnerState {
                 mode,
                 protocol,
@@ -172,10 +179,6 @@ impl TunnelManager {
         lock_unpoisoned(&self.state).to_snapshot()
     }
 
-    pub fn has_binary_installed(&self) -> bool {
-        lock_unpoisoned(&self.state).binary.installed
-    }
-
     pub fn set_mode_and_protocol(&self, mode: TunnelMode, protocol: TunnelProtocol) {
         {
             let mut st = lock_unpoisoned(&self.state);
@@ -202,44 +205,28 @@ impl TunnelManager {
     }
 
     pub fn refresh_binary_info(&self) -> TunnelBinaryInfo {
-        let managed = managed_binary_path(&self.bin_dir);
-        let (resolved, source) = if managed.is_file() {
-            (Some(managed), "managed")
-        } else if let Some(sys) = find_system_cloudflared() {
-            (Some(sys), "system")
-        } else {
-            (None, "none")
-        };
+        let latest_version = lock_unpoisoned(&self.last_release_check)
+            .as_ref()
+            .map(|(_, tag)| tag.clone());
+        let (info, resolved) = compute_binary_info(&self.bin_dir, latest_version);
 
+        let mut st = lock_unpoisoned(&self.state);
+        st.binary = info.clone();
+        st.resolved_path = resolved;
+        info
+    }
+
+    pub async fn refresh_binary_info_async(&self) -> TunnelBinaryInfo {
+        let bin_dir = self.bin_dir.clone();
         let latest_version = lock_unpoisoned(&self.last_release_check)
             .as_ref()
             .map(|(_, tag)| tag.clone());
 
-        let info = match resolved.as_ref() {
-            Some(path) => {
-                let version = probe_binary_version(path);
-                let update_available = version
-                    .as_deref()
-                    .zip(latest_version.as_deref())
-                    .is_some_and(|(inst, lat)| is_newer_version(inst, lat));
-                TunnelBinaryInfo {
-                    installed: true,
-                    path: Some(path.to_string_lossy().to_string()),
-                    version,
-                    source: source.to_string(),
-                    latest_version,
-                    update_available,
-                }
-            }
-            None => TunnelBinaryInfo {
-                installed: false,
-                path: None,
-                version: None,
-                source: "none".to_string(),
-                latest_version,
-                update_available: false,
-            },
-        };
+        let (info, resolved) = tokio::task::spawn_blocking(move || {
+            compute_binary_info(&bin_dir, latest_version)
+        })
+        .await
+        .unwrap_or_else(|_| (TunnelBinaryInfo::default(), None));
 
         let mut st = lock_unpoisoned(&self.state);
         st.binary = info.clone();
@@ -248,7 +235,7 @@ impl TunnelManager {
     }
 
     pub async fn check_latest_release(&self, force: bool) -> Result<TunnelBinaryInfo, String> {
-        let current = self.refresh_binary_info();
+        let mut current = self.refresh_binary_info_async().await;
         if !force {
             if let Some((checked_at, _)) = lock_unpoisoned(&self.last_release_check).as_ref() {
                 if checked_at.elapsed() < RELEASE_CHECK_TTL {
@@ -257,16 +244,11 @@ impl TunnelManager {
             }
         }
 
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("YTM-Deck/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|e| format!("Failed creating HTTP client: {e}"))?;
-
-        let release: serde_json::Value = client
+        let release: serde_json::Value = self
+            .http_client
             .get(GITHUB_LATEST_RELEASE_URL)
             .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(8))
             .send()
             .await
             .map_err(|e| format!("Failed checking latest cloudflared release: {e}"))?
@@ -283,14 +265,19 @@ impl TunnelManager {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Latest cloudflared release missing tag_name".to_string())?;
 
-        *lock_unpoisoned(&self.last_release_check) = Some((Instant::now(), tag));
-        let updated = self.refresh_binary_info();
+        *lock_unpoisoned(&self.last_release_check) = Some((Instant::now(), tag.clone()));
+        current.update_available = current
+            .version
+            .as_deref()
+            .is_some_and(|inst| is_newer_version(inst, &tag));
+        current.latest_version = Some(tag);
+        lock_unpoisoned(&self.state).binary = current.clone();
         self.notify_change();
-        Ok(updated)
+        Ok(current)
     }
 
     pub async fn ensure_binary(&self) -> Result<PathBuf, String> {
-        let info = self.refresh_binary_info();
+        let info = self.refresh_binary_info_async().await;
         if info.installed {
             if let Some(path) = lock_unpoisoned(&self.state).resolved_path.clone() {
                 return Ok(path);
@@ -362,16 +349,11 @@ impl TunnelManager {
             "info",
             format!("Fetching latest cloudflared release metadata for {asset_name}..."),
         );
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("YTM-Deck/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(180))
-            .build()
-            .map_err(|e| format!("Failed creating HTTP client: {e}"))?;
-
-        let release: serde_json::Value = client
+        let release: serde_json::Value = self
+            .http_client
             .get(GITHUB_LATEST_RELEASE_URL)
             .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(180))
             .send()
             .await
             .map_err(|e| format!("Failed querying cloudflared release metadata: {e}"))?
@@ -414,8 +396,10 @@ impl TunnelManager {
                 )
             })?;
 
-        let mut resp = client
+        let mut resp = self
+            .http_client
             .get(download_url)
+            .timeout(Duration::from_secs(180))
             .send()
             .await
             .map_err(|e| format!("Failed downloading {asset_name}: {e}"))?
@@ -498,7 +482,7 @@ impl TunnelManager {
             *lock_unpoisoned(&self.last_release_check) = Some((Instant::now(), tag));
         }
 
-        let info = self.refresh_binary_info();
+        let info = self.refresh_binary_info_async().await;
         self.emit_log(
             "info",
             format!(
@@ -731,7 +715,13 @@ impl TunnelManager {
             if let Some(tx) = handle.stop_tx.take() {
                 let _ = tx.send(());
             }
-            let _ = tokio::time::timeout(Duration::from_secs(4), &mut handle.supervisor_task).await;
+            if tokio::time::timeout(Duration::from_secs(4), &mut handle.supervisor_task)
+                .await
+                .is_err()
+            {
+                handle.supervisor_task.abort();
+                self.force_kill_sync();
+            }
             self.emit_log("info", "Stopped cloudflared tunnel.");
         }
         {
@@ -980,6 +970,47 @@ fn reserve_ephemeral_port() -> Result<u16, String> {
         .local_addr()
         .map(|a| a.port())
         .map_err(|e| format!("Failed reading metrics port: {e}"))
+}
+
+fn compute_binary_info(
+    bin_dir: &Path,
+    latest_version: Option<String>,
+) -> (TunnelBinaryInfo, Option<PathBuf>) {
+    let managed = managed_binary_path(bin_dir);
+    let (resolved, source) = if managed.is_file() {
+        (Some(managed), "managed")
+    } else if let Some(sys) = find_system_cloudflared() {
+        (Some(sys), "system")
+    } else {
+        (None, "none")
+    };
+
+    let info = match resolved.as_ref() {
+        Some(path) => {
+            let version = probe_binary_version(path);
+            let update_available = version
+                .as_deref()
+                .zip(latest_version.as_deref())
+                .is_some_and(|(inst, lat)| is_newer_version(inst, lat));
+            TunnelBinaryInfo {
+                installed: true,
+                path: Some(path.to_string_lossy().to_string()),
+                version,
+                source: source.to_string(),
+                latest_version,
+                update_available,
+            }
+        }
+        None => TunnelBinaryInfo {
+            installed: false,
+            path: None,
+            version: None,
+            source: "none".to_string(),
+            latest_version,
+            update_available: false,
+        },
+    };
+    (info, resolved)
 }
 
 fn managed_binary_path(bin_dir: &Path) -> PathBuf {

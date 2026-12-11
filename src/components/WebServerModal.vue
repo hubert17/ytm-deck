@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { encode as encodeQr } from 'uqr';
-import { Check, Copy, Download, Globe, Play, Square } from '@lucide/vue';
+import { Check, Copy, Download, Globe, Play, Square, X } from '@lucide/vue';
 import Dialog from '@/components/ui/Dialog.vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
@@ -11,6 +11,7 @@ import {
   type TunnelProtocol,
 } from '@/stores/webServerStore.ts';
 import { extractCloudflareTunnelToken } from '@/utils/tunnelToken.ts';
+import { useTransientKey } from '@/utils/useTransientFlag.ts';
 
 const props = defineProps<{
   open: boolean;
@@ -30,7 +31,7 @@ const tunnelProtocol = ref<TunnelProtocol>('auto');
 const autoStartTunnel = ref(true);
 const publicTunnelUrl = ref('');
 const tunnelTokenInput = ref('');
-const copiedKey = ref<string | null>(null);
+const { activeKey: copiedKey, trigger: triggerCopiedKey } = useTransientKey(1500);
 
 watch(
   () => props.open,
@@ -57,7 +58,7 @@ const shareUrl = computed(() => {
 });
 
 const qrData = computed(() => {
-  if (!shareUrl.value) return null;
+  if (!props.open || !shareUrl.value) return null;
   try {
     const encoded = encodeQr(shareUrl.value, { border: 1, ecc: 'M' });
     const parts: string[] = [];
@@ -76,10 +77,7 @@ const qrData = computed(() => {
 
 async function copyValue(key: string, val: string) {
   await navigator.clipboard.writeText(val);
-  copiedKey.value = key;
-  setTimeout(() => {
-    copiedKey.value = null;
-  }, 1500);
+  triggerCopiedKey(key);
 }
 
 async function saveTunnel() {
@@ -132,14 +130,14 @@ async function toggleServer() {
             <input
               v-model.number="port"
               type="number"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             />
           </div>
           <div class="space-y-1">
             <label class="text-xs text-[var(--muted-foreground)]">Bind Mode</label>
             <select
               v-model="bindMode"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             >
               <option value="localhost">Localhost only (127.0.0.1)</option>
               <option value="lan">LAN (0.0.0.0)</option>
@@ -200,7 +198,9 @@ async function toggleServer() {
       <!-- Cloudflare Tunnel Sidecar -->
       <div class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-semibold">Cloudflare Tunnel (`cloudflared`)</div>
+          <div class="font-semibold">
+            Cloudflare Tunnel (<code class="font-mono text-xs">cloudflared</code>)
+          </div>
           <Badge :tone="webStore.status?.tunnel.status === 'connected' ? 'success' : 'neutral'">
             {{ webStore.status?.tunnel.status || 'disabled' }}
           </Badge>
@@ -211,7 +211,7 @@ async function toggleServer() {
             <label class="text-xs text-[var(--muted-foreground)]">Tunnel Mode</label>
             <select
               v-model="tunnelMode"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             >
               <option value="external">External / Disabled</option>
               <option value="quickTunnel">Quick Tunnel (*.trycloudflare.com)</option>
@@ -222,7 +222,7 @@ async function toggleServer() {
             <label class="text-xs text-[var(--muted-foreground)]">Protocol</label>
             <select
               v-model="tunnelProtocol"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             >
               <option value="auto">Auto</option>
               <option value="quic">QUIC</option>
@@ -243,7 +243,7 @@ async function toggleServer() {
               v-model="tunnelTokenInput"
               type="password"
               placeholder="Paste token or cloudflared service command"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             />
           </div>
           <div class="space-y-1">
@@ -252,7 +252,7 @@ async function toggleServer() {
               v-model="publicTunnelUrl"
               type="url"
               placeholder="https://ytm.example.com"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             />
           </div>
         </div>
@@ -264,11 +264,14 @@ async function toggleServer() {
 
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div class="flex items-center gap-2">
-            <Button variant="outline" size="sm" @click="saveTunnel">Save Tunnel Config</Button>
+            <Button variant="outline" size="sm" :disabled="webStore.loading" @click="saveTunnel">
+              Save Tunnel Config
+            </Button>
             <Button
               v-if="tunnelMode !== 'external'"
               variant="secondary"
               size="sm"
+              :disabled="webStore.loading"
               @click="
                 webStore.status?.tunnel.status === 'connected' || webStore.status?.tunnel.status === 'starting'
                   ? webStore.stopTunnel()
@@ -298,8 +301,20 @@ async function toggleServer() {
           </Button>
         </div>
 
-        <div v-if="webStore.status?.tunnel.lastError || webStore.error" class="text-xs text-red-600 dark:text-red-400">
-          {{ webStore.status?.tunnel.lastError || webStore.error }}
+        <div
+          v-if="webStore.status?.tunnel.lastError || webStore.error"
+          class="flex items-start justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400"
+        >
+          <span>{{ webStore.status?.tunnel.lastError || webStore.error }}</span>
+          <button
+            v-if="webStore.error"
+            type="button"
+            aria-label="Dismiss error"
+            class="shrink-0 rounded p-0.5 hover:bg-red-500/20 cursor-pointer"
+            @click="webStore.error = null"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
     </div>

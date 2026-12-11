@@ -3,10 +3,9 @@ members = ["crates/ytm-deck-core", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
-authors = ["hubert17"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -23,8 +23,10 @@ A personal, cross-platform (**Windows & macOS**) YouTube Music playlist generato
 
 Pre-built installers are published on [GitHub Releases](https://github.com/hubert17/ytm-deck/releases):
 
-- **Windows:** `.msi` or NSIS `.exe` installer (uses Microsoft Edge WebView2 Runtime, built into Windows 11 and most Windows 10 systems).
-- **macOS (Apple Silicon):** `.dmg` bundle (`aarch64-apple-darwin`).
+- **Windows (x64):** `.msi` or NSIS `-setup.exe` installer (`x86_64-pc-windows-msvc`).
+- **Windows (ARM64):** NSIS `-setup.exe` installer (`aarch64-pc-windows-msvc`).
+  - *(Uses Microsoft Edge WebView2 Runtime, built into Windows 11 and most Windows 10 systems.)*
+- **macOS (Apple Silicon / arm64):** `.dmg` bundle (`aarch64-apple-darwin`).
   - Release builds use ad-hoc signing (`"-"`). If macOS Gatekeeper blocks the app on first launch, remove the quarantine attribute and open it again:
     ```bash
     xattr -cr /Applications/YTM-Deck.app
@@ -100,12 +102,12 @@ npm run tauri build
 
 The [CI & Release workflow](.github/workflows/release.yml) runs `npm ci`, `npm test`, `npm run build`, and `cargo test --workspace` across Ubuntu, macOS, and Windows on pushes and pull requests to `main`.
 
-Pushing a version tag matching `v*` triggers cross-platform builds (`windows-latest` and `macos-latest` `aarch64-apple-darwin`) and creates a draft GitHub Release once all tests pass. Keep the version aligned across these three files before tagging:
+Pushing a version tag matching `v*` triggers cross-platform builds (**Windows x64** on `windows-latest`, **Windows ARM64** on `windows-11-arm`, and **macOS Apple Silicon** on `macos-latest` `aarch64-apple-darwin`) and creates a draft GitHub Release once all tests pass. Keep the version aligned across these three files before tagging:
 - `package.json`
 - `Cargo.toml`
 - `src-tauri/tauri.conf.json`
 
 ```bash
-git tag -a v0.1.0 -m "Release v0.1.0"
-git push origin v0.1.0
+git tag -a v0.1.1 -m "Release v0.1.1"
+git push origin v0.1.1
 ```

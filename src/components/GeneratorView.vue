@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
-import { BookmarkPlus, RotateCcw, Search, Sparkles } from '@lucide/vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { BookmarkPlus, Check, Loader2, RefreshCw, RotateCcw, Search, Sparkles, X } from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import ResolveReviewTable from '@/components/ResolveReviewTable.vue';
@@ -8,21 +8,61 @@ import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
 import { previewTracklist } from '@/utils/parserPreview.ts';
+import { useConfirmAction, useTransientFlag } from '@/utils/useTransientFlag.ts';
 
 const gen = useGeneratorStore();
 const playlistStore = usePlaylistStore();
 const authStore = useAuthStore();
 
-const draftSavedFeedback = ref(false);
+const { active: draftSavedFeedback, trigger: triggerDraftSaved } = useTransientFlag(1800);
+const { confirmingKey, requestOrConfirm } = useConfirmAction(3000);
 
-const preview = computed(() => previewTracklist(gen.rawLines));
+const debouncedRawLines = ref(gen.rawLines);
+let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+watch(
+  () => gen.rawLines,
+  (val) => {
+    if (debounceTimer !== null) clearTimeout(debounceTimer);
+    if (!val.trim()) {
+      debouncedRawLines.value = val;
+      return;
+    }
+    debounceTimer = setTimeout(() => {
+      debouncedRawLines.value = val;
+      debounceTimer = null;
+    }, 150);
+  }
+);
+onBeforeUnmount(() => {
+  if (debounceTimer !== null) clearTimeout(debounceTimer);
+});
+
+const preview = computed(() => previewTracklist(debouncedRawLines.value));
+const hasEditorContent = computed(
+  () => Boolean(gen.rawLines.trim() || gen.resolvedRows.length > 0 || gen.playlistName.trim())
+);
 
 async function handleSaveDraft() {
-  await gen.saveAsDraft();
-  draftSavedFeedback.value = true;
-  setTimeout(() => {
-    draftSavedFeedback.value = false;
-  }, 1800);
+  try {
+    await gen.saveAsDraft();
+    triggerDraftSaved();
+  } catch (e) {
+    gen.actionError = e instanceof Error ? e.message : String(e);
+  }
+}
+
+function handleClear() {
+  if (!hasEditorContent.value) {
+    gen.resetAll();
+    return;
+  }
+  requestOrConfirm('clear', () => gen.resetAll());
+}
+
+function handleEditorShortcut() {
+  if (!gen.resolving && gen.rawLines.trim()) {
+    void gen.startResolve();
+  }
 }
 
 function handlePlaylistSelect(e: Event) {
@@ -73,12 +113,18 @@ function handlePlaylistSelect(e: Event) {
 
         <div class="flex items-center gap-2">
           <Button variant="outline" size="sm" :disabled="!gen.rawLines.trim()" @click="handleSaveDraft">
-            <BookmarkPlus class="h-3.5 w-3.5" />
+            <Check v-if="draftSavedFeedback" class="h-3.5 w-3.5 text-emerald-500" />
+            <BookmarkPlus v-else class="h-3.5 w-3.5" />
             {{ draftSavedFeedback ? 'Draft Saved!' : 'Save Draft' }}
           </Button>
-          <Button variant="ghost" size="sm" @click="gen.resetAll">
+          <Button
+            :variant="confirmingKey === 'clear' ? 'danger' : 'ghost'"
+            size="sm"
+            :disabled="!hasEditorContent"
+            @click="handleClear"
+          >
             <RotateCcw class="h-3.5 w-3.5" />
-            Clear
+            {{ confirmingKey === 'clear' ? 'Confirm Clear?' : 'Clear' }}
           </Button>
         </div>
       </div>
@@ -123,7 +169,7 @@ function handlePlaylistSelect(e: Event) {
         <div class="flex gap-2">
           <select
             :value="gen.appendPlaylistId ?? ''"
-            class="flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-sm"
+            class="flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
             @change="handlePlaylistSelect"
           >
             <option value="" disabled>Select one of your YouTube playlists...</option>
@@ -136,6 +182,7 @@ function handlePlaylistSelect(e: Event) {
             :disabled="!authStore.status.connected || playlistStore.loadingPlaylists"
             @click="playlistStore.refreshPlaylists"
           >
+            <RefreshCw :class="['h-3.5 w-3.5', playlistStore.loadingPlaylists && 'animate-spin']" />
             Refresh
           </Button>
         </div>
@@ -162,7 +209,12 @@ function handlePlaylistSelect(e: Event) {
           rows="9"
           class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] p-3.5 font-mono text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-rose-500/50"
           placeholder="Daft Punk - Instant Crush&#10;Radiohead - Weird Fishes/Arpeggi&#10;Fleetwood Mac - Dreams&#10;Blink-182 - All the Small Things"
+          @keydown.ctrl.enter.prevent="handleEditorShortcut"
+          @keydown.meta.enter.prevent="handleEditorShortcut"
         />
+        <p class="text-[11px] text-[var(--muted-foreground)]">
+          Tip: Press <kbd class="rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px]">Ctrl+Enter</kbd> to resolve. Add <code class="font-mono">(Live)</code> or <code class="font-mono">(Acoustic)</code> only when you want non-studio versions.
+        </p>
       </div>
 
       <!-- Matching Options & CTA -->
@@ -182,10 +234,11 @@ function handlePlaylistSelect(e: Event) {
 
         <Button
           size="lg"
-          :disabled="gen.resolving || preview.totalLines === 0"
+          :disabled="gen.resolving || !gen.rawLines.trim()"
           @click="gen.startResolve"
         >
-          <Sparkles v-if="gen.autoPublish" class="h-4 w-4" />
+          <Loader2 v-if="gen.resolving" class="h-4 w-4 animate-spin" />
+          <Sparkles v-else-if="gen.autoPublish" class="h-4 w-4" />
           <Search v-else class="h-4 w-4" />
           {{
             gen.resolving
@@ -199,9 +252,17 @@ function handlePlaylistSelect(e: Event) {
 
       <div
         v-if="gen.actionError"
-        class="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400"
+        class="flex items-start justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400"
       >
-        {{ gen.actionError }}
+        <span>{{ gen.actionError }}</span>
+        <button
+          type="button"
+          aria-label="Dismiss error"
+          class="shrink-0 rounded p-0.5 hover:bg-red-500/20 cursor-pointer"
+          @click="gen.actionError = null"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
       </div>
     </section>
 

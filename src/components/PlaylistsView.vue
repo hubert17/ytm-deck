@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted } from 'vue';
-import { ExternalLink, ListMusic, Plus, RefreshCw } from '@lucide/vue';
+import { ExternalLink, ListMusic, Plus, RefreshCw, X } from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
@@ -58,9 +58,17 @@ function appendToPlaylist(pl: YouTubePlaylistSummary) {
 
     <div
       v-else-if="playlistStore.playlistsError"
-      class="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400"
+      class="flex items-start justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400"
     >
-      {{ playlistStore.playlistsError }}
+      <span>{{ playlistStore.playlistsError }}</span>
+      <button
+        type="button"
+        aria-label="Dismiss error"
+        class="shrink-0 rounded p-0.5 hover:bg-red-500/20 cursor-pointer"
+        @click="playlistStore.playlistsError = null"
+      >
+        <X class="h-3.5 w-3.5" />
+      </button>
     </div>
 
     <div
@@ -81,6 +89,8 @@ function appendToPlaylist(pl: YouTubePlaylistSummary) {
             v-if="pl.thumbnailUrl"
             :src="pl.thumbnailUrl"
             alt="Playlist cover"
+            loading="lazy"
+            decoding="async"
             class="h-14 w-14 shrink-0 rounded-lg object-cover border border-[var(--border)]"
           />
           <div

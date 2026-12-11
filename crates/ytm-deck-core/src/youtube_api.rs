@@ -205,10 +205,16 @@ impl YouTubeApiClient {
             .await?;
 
         let status = resp.status().as_u16();
-        let json: serde_json::Value = resp.json().await?;
-        if status >= 400 {
-            return Err(Self::classify_api_error(status, &json.to_string()));
+        let text = resp.text().await?;
+        let status_ok = status < 400;
+        if !status_ok {
+            return Err(Self::classify_api_error(status, &text));
         }
+        let json: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| YouTubeApiError::ApiError {
+                status,
+                message: format!("Invalid YouTube API JSON: {e}"),
+            })?;
 
         let Some(first) = json
             .get("items")
@@ -252,9 +258,6 @@ impl YouTubeApiClient {
         let mut quota_used = 0u32;
 
         for chunk in video_ids.chunks(50) {
-            if chunk.is_empty() {
-                continue;
-            }
             let joined = chunk.join(",");
             let resp = self
                 .http
@@ -266,10 +269,15 @@ impl YouTubeApiClient {
 
             quota_used += 1;
             let status = resp.status().as_u16();
-            let json: serde_json::Value = resp.json().await?;
+            let text = resp.text().await?;
             if status >= 400 {
-                return Err(Self::classify_api_error(status, &json.to_string()));
+                return Err(Self::classify_api_error(status, &text));
             }
+            let json: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| YouTubeApiError::ApiError {
+                    status,
+                    message: format!("Invalid YouTube API JSON: {e}"),
+                })?;
 
             if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
                 for item in items {
@@ -335,10 +343,15 @@ impl YouTubeApiClient {
             let resp = req.send().await?;
             quota_used += 1;
             let status = resp.status().as_u16();
-            let json: serde_json::Value = resp.json().await?;
+            let text = resp.text().await?;
             if status >= 400 {
-                return Err(Self::classify_api_error(status, &json.to_string()));
+                return Err(Self::classify_api_error(status, &text));
             }
+            let json: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| YouTubeApiError::ApiError {
+                    status,
+                    message: format!("Invalid YouTube API JSON: {e}"),
+                })?;
 
             if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
                 for item in items {
@@ -414,7 +427,7 @@ impl YouTubeApiClient {
         let mut page_token: Option<String> = None;
         let mut quota_used = 0u32;
 
-        for _ in 0..20 {
+        for _ in 0..100 {
             let mut req = self
                 .http
                 .get(format!("{YOUTUBE_API_BASE}/playlistItems"))
@@ -431,10 +444,15 @@ impl YouTubeApiClient {
             let resp = req.send().await?;
             quota_used += 1;
             let status = resp.status().as_u16();
-            let json: serde_json::Value = resp.json().await?;
+            let text = resp.text().await?;
             if status >= 400 {
-                return Err(Self::classify_api_error(status, &json.to_string()));
+                return Err(Self::classify_api_error(status, &text));
             }
+            let json: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| YouTubeApiError::ApiError {
+                    status,
+                    message: format!("Invalid YouTube API JSON: {e}"),
+                })?;
 
             if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
                 for item in items {
@@ -527,10 +545,16 @@ impl YouTubeApiClient {
             .await?;
 
         let status = resp.status().as_u16();
-        let json: serde_json::Value = resp.json().await?;
-        if status >= 400 {
-            return Err(Self::classify_api_error(status, &json.to_string()));
+        let text = resp.text().await?;
+        let status_ok = status < 400;
+        if !status_ok {
+            return Err(Self::classify_api_error(status, &text));
         }
+        let json: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| YouTubeApiError::ApiError {
+                status,
+                message: format!("Invalid YouTube API JSON: {e}"),
+            })?;
 
         let id = json
             .get("id")

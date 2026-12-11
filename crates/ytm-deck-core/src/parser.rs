@@ -59,15 +59,25 @@ fn normalize_segment(input: &str) -> String {
     out.trim().to_string()
 }
 
+fn explicit_modifier_regexes() -> &'static [(&'static str, Regex)] {
+    static RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    RES.get_or_init(|| {
+        EXPLICIT_MODIFIER_KEYWORDS
+            .iter()
+            .map(|&kw| {
+                let pattern = format!(r"\b{}\b", regex::escape(kw));
+                (kw, Regex::new(&pattern).expect("valid modifier regex"))
+            })
+            .collect()
+    })
+}
+
 pub fn extract_allowed_modifiers(raw: &str) -> HashSet<String> {
     let lower = raw.to_lowercase();
     let mut modifiers = HashSet::new();
-    for &kw in EXPLICIT_MODIFIER_KEYWORDS {
-        let pattern = format!(r"\b{}\b", regex::escape(kw));
-        if let Ok(re) = Regex::new(&pattern) {
-            if re.is_match(&lower) {
-                modifiers.insert(kw.to_string());
-            }
+    for &(kw, ref re) in explicit_modifier_regexes() {
+        if re.is_match(&lower) {
+            modifiers.insert(kw.to_string());
         }
     }
     modifiers
