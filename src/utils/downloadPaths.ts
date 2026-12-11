@@ -1,3 +1,13 @@
+const ILLEGAL_FILENAME_CHARS_RE = /[\x00-\x1f\x7f\\/:*?"<>|]/g;
+
+/**
+ * Strip characters that are illegal in Windows/macOS filenames while leaving
+ * spaces and normal punctuation intact during live input.
+ */
+export function stripIllegalFilenameChars(raw: string): string {
+  return raw.replace(ILLEGAL_FILENAME_CHARS_RE, '');
+}
+
 const WINDOWS_RESERVED_NAMES = new Set([
   'CON',
   'PRN',

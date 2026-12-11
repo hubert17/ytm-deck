@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch, Semaphore};
 use uuid::Uuid;
@@ -794,6 +794,28 @@ enum TrackOutcome {
     Failed(String),
 }
 
+async fn read_lines_lossy<R>(reader: R, mut on_line: impl FnMut(String))
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf_reader = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        match buf_reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                on_line(line);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 async fn run_ytdlp_track(
     ytdlp_bin: &Path,
     args: &[String],
@@ -805,6 +827,8 @@ async fn run_ytdlp_track(
 ) -> TrackOutcome {
     let mut cmd = Command::new(ytdlp_bin);
     cmd.args(args)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8:replace")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -835,24 +859,28 @@ async fn run_ytdlp_track(
     let stderr = child.stderr.take();
 
     let last_error_line = Arc::new(Mutex::new(None::<String>));
+    let last_ytdlp_error = Arc::new(Mutex::new(None::<String>));
     let err_slot = last_error_line.clone();
+    let ytdlp_err_slot = last_ytdlp_error.clone();
     let stderr_task = stderr.map(|err_stream| {
         tokio::spawn(async move {
-            let mut lines = BufReader::new(err_stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            read_lines_lossy(err_stream, |line| {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
+                    if trimmed.starts_with("ERROR:") {
+                        *lock_unpoisoned(&ytdlp_err_slot) = Some(trimmed.to_string());
+                    }
                     *lock_unpoisoned(&err_slot) = Some(trimmed.to_string());
                 }
-            }
+            })
+            .await;
         })
     });
 
     let stdout_task = stdout.map(|out_stream| {
         tokio::spawn(async move {
-            let mut lines = BufReader::new(out_stream).lines();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
-            while let Ok(Some(line)) = lines.next_line().await {
+            read_lines_lossy(out_stream, |line| {
                 if let Some((pct, speed, eta, finished)) = parse_progress_line(&line) {
                     if finished || last_emit.elapsed() >= Duration::from_millis(250) {
                         last_emit = Instant::now();
@@ -865,7 +893,8 @@ async fn run_ytdlp_track(
                 } else if is_postprocessing_line(&line) {
                     on_progress(TrackProgressEvent::PostProcessing);
                 }
-            }
+            })
+            .await;
         })
     });
 
@@ -886,14 +915,18 @@ async fn run_ytdlp_track(
                     if target_dir.join(format!("{stem}.opus")).is_file() {
                         TrackOutcome::Completed
                     } else {
-                        let detail = lock_unpoisoned(&last_error_line).clone();
+                        let detail = lock_unpoisoned(&last_ytdlp_error)
+                            .clone()
+                            .or_else(|| lock_unpoisoned(&last_error_line).clone());
                         TrackOutcome::Failed(
                             detail.unwrap_or_else(|| "yt-dlp exited without producing .opus file.".to_string())
                         )
                     }
                 }
                 Ok(status) => {
-                    let detail = lock_unpoisoned(&last_error_line).clone();
+                    let detail = lock_unpoisoned(&last_ytdlp_error)
+                        .clone()
+                        .or_else(|| lock_unpoisoned(&last_error_line).clone());
                     TrackOutcome::Failed(
                         detail.unwrap_or_else(|| format!("yt-dlp exited with {status}"))
                     )
@@ -1132,5 +1165,21 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--js-runtimes", "deno:/bin/deno"]));
         assert!(args.windows(2).any(|w| w == ["--cookies", "/tmp/cookies.txt"]));
         assert!(args.last().unwrap().ends_with("watch?v=dQw4w9WgXcQ"));
+    }
+
+    #[tokio::test]
+    async fn read_lines_lossy_survives_non_utf8_windows_bytes() {
+        let payload: &[u8] = b"[download] Destination: C:\\Music\\90s\x962000s\\Roxette - Joyride.webm\r\nYTMDECK_DL| 50.0%| 2.0MiB/s|00:02|downloading\r\n[ExtractAudio] Destination: done\n";
+        let mut lines = Vec::new();
+        read_lines_lossy(std::io::Cursor::new(payload), |line| {
+            lines.push(line);
+        })
+        .await;
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("Roxette - Joyride.webm"));
+        assert!(lines[0].contains('\u{FFFD}'));
+        assert!(parse_progress_line(&lines[1]).is_some());
+        assert!(is_postprocessing_line(&lines[2]));
     }
 }

@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { BookmarkPlus, Check, FolderOpen, Loader2, RefreshCw, RotateCcw, Search, Sparkles, X } from '@lucide/vue';
+import { BookmarkPlus, Check, Eye, FolderOpen, Loader2, RefreshCw, RotateCcw, Search, Sparkles, WandSparkles, X } from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
+import AiPromptModal from '@/components/AiPromptModal.vue';
 import ResolveReviewTable from '@/components/ResolveReviewTable.vue';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
 import { isDesktopHostRef, pickDownloadFolder } from '@/services/platform.ts';
-import { joinPreviewPath } from '@/utils/downloadPaths.ts';
+import { buildAiPlaylistPrompt } from '@/utils/aiPrompt.ts';
+import { copyTextToClipboard } from '@/utils/clipboard.ts';
+import { joinPreviewPath, stripIllegalFilenameChars } from '@/utils/downloadPaths.ts';
 import { previewTracklist } from '@/utils/parserPreview.ts';
 import { useConfirmAction, useTransientFlag } from '@/utils/useTransientFlag.ts';
 
@@ -21,7 +24,9 @@ const playlistStore = usePlaylistStore();
 const authStore = useAuthStore();
 
 const { active: draftSavedFeedback, trigger: triggerDraftSaved } = useTransientFlag(1800);
+const { active: aiPromptCopied, trigger: triggerAiPromptCopied } = useTransientFlag(1800);
 const { confirmingKey, requestOrConfirm } = useConfirmAction(3000);
+const aiPromptModalOpen = ref(false);
 
 const debouncedRawLines = ref(gen.rawLines);
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -92,6 +97,40 @@ async function handleBrowseFolder() {
     gen.customDownloadDir = chosen;
   }
 }
+
+function handlePlaylistNameInput(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const raw = input.value;
+  const cleaned = stripIllegalFilenameChars(raw);
+  if (cleaned !== raw) {
+    const cursor = input.selectionStart ?? raw.length;
+    const removedBeforeCursor =
+      cursor - stripIllegalFilenameChars(raw.slice(0, cursor)).length;
+    const nextCursor = Math.max(0, cursor - removedBeforeCursor);
+    input.value = cleaned;
+    input.setSelectionRange(nextCursor, nextCursor);
+  }
+  gen.playlistName = cleaned;
+}
+
+async function handleCopyAiPrompt() {
+  const prompt = buildAiPlaylistPrompt({
+    mode: gen.mode,
+    playlistName: gen.playlistName,
+    playlistDescription: gen.playlistDescription,
+    appendPlaylistTitle: gen.appendPlaylistTitle,
+    appendPlaylistItemCount: gen.appendPlaylistItemCount,
+    rawLines: gen.rawLines,
+    includeContext: true,
+  });
+  try {
+    await copyTextToClipboard(prompt);
+    gen.actionError = null;
+    triggerAiPromptCopied();
+  } catch (e) {
+    gen.actionError = e instanceof Error ? e.message : String(e);
+  }
+}
 </script>
 
 <template>
@@ -154,10 +193,11 @@ async function handleBrowseFolder() {
         <div class="sm:col-span-2 space-y-1.5">
           <label class="text-xs font-medium text-[var(--muted-foreground)]">Playlist Name</label>
           <input
-            v-model="gen.playlistName"
+            :value="gen.playlistName"
             type="text"
             placeholder="Late Night Studio Mix"
             class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            @input="handlePlaylistNameInput"
           />
         </div>
         <div class="space-y-1.5">
@@ -264,6 +304,34 @@ async function handleBrowseFolder() {
             <Badge v-if="preview.missingSeparatorLines > 0" tone="danger">
               {{ preview.missingSeparatorLines }} missing "-"
             </Badge>
+            <div class="flex flex-wrap items-center gap-1.5 pl-1">
+              <span
+                v-if="!gen.rawLines.trim()"
+                class="mr-1 text-[11px] text-[var(--muted-foreground)]"
+              >
+                Not sure what to add?
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                title="Copy AI curation prompt for Gemini or ChatGPT"
+                @click="handleCopyAiPrompt"
+              >
+                <Check v-if="aiPromptCopied" class="h-3.5 w-3.5 text-emerald-500" />
+                <WandSparkles v-else class="h-3.5 w-3.5" />
+                {{ aiPromptCopied ? 'Prompt Copied!' : 'Copy AI Prompt' }}
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                class="h-8 w-8"
+                aria-label="Preview AI prompt"
+                title="Preview AI prompt & open Gemini/ChatGPT"
+                @click="aiPromptModalOpen = true"
+              >
+                <Eye class="h-3.5 w-3.5" />
+              </Button>
+            </div>
           </div>
         </div>
         <textarea
@@ -329,5 +397,6 @@ async function handleBrowseFolder() {
     </section>
 
     <ResolveReviewTable @navigate-downloads="emit('navigateDownloads')" />
+    <AiPromptModal v-model:open="aiPromptModalOpen" />
   </div>
 </template>
