@@ -1337,14 +1337,29 @@ async fn api_download_tools_status(
     Json(app_state.download_tools.refresh_all_async().await).into_response()
 }
 
+fn is_safe_rel_asset_path(req_path: &str) -> bool {
+    !req_path.is_empty()
+        && !req_path.contains('\\')
+        && Path::new(req_path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn normalize_embedded_mime(mime: &str) -> &str {
+    match mime {
+        "text/html" => "text/html; charset=utf-8",
+        "text/css" => "text/css; charset=utf-8",
+        "text/javascript" | "application/javascript" => "application/javascript; charset=utf-8",
+        "" => "application/octet-stream",
+        other => other,
+    }
+}
+
 fn resolve_safe_asset_path(canon_dist: &Path, req_path: &str) -> Option<PathBuf> {
-    if req_path.is_empty() || req_path.contains('\\') {
+    if !is_safe_rel_asset_path(req_path) {
         return None;
     }
     let rel = Path::new(req_path);
-    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-        return None;
-    }
     let candidate = canon_dist.join(rel);
     let canon_candidate = std::fs::canonicalize(candidate).ok()?;
     if canon_candidate.starts_with(canon_dist) {
@@ -1355,39 +1370,59 @@ fn resolve_safe_asset_path(canon_dist: &Path, req_path: &str) -> Option<PathBuf>
 }
 
 async fn spa_fallback(State(st): State<WebRouterState>, uri: Uri) -> Response {
-    let Some(dist_dir) = st.dist_dir.as_ref() else {
-        return (
+    let req_path = uri.path().trim_start_matches('/');
+    if req_path == "api" || req_path.starts_with("api/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    if let Some(dist_dir) = st.dist_dir.as_ref() {
+        if let Some(safe_path) = resolve_safe_asset_path(dist_dir, req_path) {
+            if tokio::fs::metadata(&safe_path)
+                .await
+                .is_ok_and(|m| m.is_file())
+            {
+                if let Ok(bytes) = tokio::fs::read(&safe_path).await {
+                    let mime = guess_mime(&safe_path);
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, mime)
+                        .body(Body::from(bytes))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+            }
+        }
+
+        let index_path = dist_dir.join("index.html");
+        return match tokio::fs::read(&index_path).await {
+            Ok(bytes) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            Err(_) => (StatusCode::NOT_FOUND, "index.html missing").into_response(),
+        };
+    }
+
+    let resolver = st.app.asset_resolver();
+    let embedded = if is_safe_rel_asset_path(req_path) {
+        resolver
+            .get(req_path.to_string())
+            .or_else(|| resolver.get("index.html".to_string()))
+    } else {
+        resolver.get("index.html".to_string())
+    };
+
+    match embedded {
+        Some(asset) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, normalize_embedded_mime(&asset.mime_type))
+            .body(Body::from(asset.bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => (
             StatusCode::SERVICE_UNAVAILABLE,
             "Frontend dist/ bundle not found. Run 'npm run build' first.",
         )
-            .into_response();
-    };
-
-    let req_path = uri.path().trim_start_matches('/');
-    if let Some(safe_path) = resolve_safe_asset_path(dist_dir, req_path) {
-        if tokio::fs::metadata(&safe_path)
-            .await
-            .is_ok_and(|m| m.is_file())
-        {
-            if let Ok(bytes) = tokio::fs::read(&safe_path).await {
-                let mime = guess_mime(&safe_path);
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, mime)
-                    .body(Body::from(bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            }
-        }
-    }
-
-    let index_path = dist_dir.join("index.html");
-    match tokio::fs::read(&index_path).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(_) => (StatusCode::NOT_FOUND, "index.html missing").into_response(),
+            .into_response(),
     }
 }
 
@@ -1578,5 +1613,22 @@ mod tests {
         assert!(resolve_safe_asset_path(&canon_base, r"assets\app.js").is_none());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn embedded_asset_helpers_validate_paths_and_normalize_mime() {
+        assert!(is_safe_rel_asset_path("assets/index.js"));
+        assert!(is_safe_rel_asset_path("theme-init.js"));
+        assert!(!is_safe_rel_asset_path(""));
+        assert!(!is_safe_rel_asset_path("../secret"));
+        assert!(!is_safe_rel_asset_path(r"assets\index.js"));
+
+        assert_eq!(normalize_embedded_mime("text/html"), "text/html; charset=utf-8");
+        assert_eq!(
+            normalize_embedded_mime("text/javascript"),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(normalize_embedded_mime(""), "application/octet-stream");
+        assert_eq!(normalize_embedded_mime("image/png"), "image/png");
     }
 }
