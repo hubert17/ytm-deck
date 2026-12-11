@@ -28,6 +28,7 @@ use crate::{
 };
 use ytm_deck_core::models::{
     AppSettings, DraftPlaylist, PlaylistPrivacy, PublishRequest, ResolveRequest,
+    StartDownloadRequest,
 };
 use ytm_deck_core::resolve_single_line;
 
@@ -631,6 +632,20 @@ fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
         .route("/api/quota", get(api_quota))
         .route("/api/settings", get(api_get_settings).put(api_save_settings))
         .route("/api/cache/matches", delete(api_clear_match_cache))
+        .route("/api/downloads", get(api_list_downloads))
+        .route("/api/downloads/start", post(api_start_download))
+        .route(
+            "/api/downloads/playlist/{id}",
+            post(api_start_playlist_download),
+        )
+        .route("/api/downloads/{batch_id}/cancel", post(api_cancel_download))
+        .route("/api/downloads/{batch_id}/retry", post(api_retry_download))
+        .route(
+            "/api/downloads/finished",
+            delete(api_clear_finished_downloads),
+        )
+        .route("/api/downloads/events", get(api_download_events))
+        .route("/api/downloads/tools", get(api_download_tools_status))
         .fallback(get(spa_fallback))
         .with_state(router_state)
 }
@@ -1118,7 +1133,12 @@ async fn api_get_settings(State(st): State<WebRouterState>, headers: HeaderMap) 
         return r;
     }
     let app_state = st.app.state::<AppState>();
-    Json(crate::build_public_settings_view(&app_state.storage)).into_response()
+    Json(crate::build_public_settings_view(
+        &app_state.storage,
+        &app_state.downloader.default_music_dir(),
+        true,
+    ))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1140,9 +1160,11 @@ async fn api_save_settings(
     let app_state = st.app.state::<AppState>();
     let view = crate::apply_settings_update(
         &app_state.storage,
+        &app_state.downloader.default_music_dir(),
         body.settings,
         body.google_client_id,
         body.google_client_secret,
+        false,
     );
     Json(view).into_response()
 }
@@ -1154,6 +1176,165 @@ async fn api_clear_match_cache(State(st): State<WebRouterState>, headers: Header
     let app_state = st.app.state::<AppState>();
     let _ = app_state.storage.clear_match_cache();
     Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn api_list_downloads(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    Json(app_state.downloader.list_batches()).into_response()
+}
+
+async fn api_start_download(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Json(req): Json<StartDownloadRequest>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match app_state.downloader.start_batch(req, true) {
+        Ok(batch) => Json(batch).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartPlaylistDownloadBody {
+    playlist_title: String,
+}
+
+async fn api_start_playlist_download(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<StartPlaylistDownloadBody>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let items = match crate::fetch_playlist_items(&app_state, &id).await {
+        Ok(items) => items,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+    };
+    let req = StartDownloadRequest {
+        playlist_name: body.playlist_title,
+        target_dir_override: None,
+        append_mode: false,
+        tracks: crate::playlist_items_to_download_inputs(items),
+    };
+    match app_state.downloader.start_batch(req, true) {
+        Ok(batch) => Json(batch).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_cancel_download(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(batch_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match app_state.downloader.cancel_batch(&batch_id) {
+        Ok(batch) => Json(batch).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_retry_download(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(batch_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match app_state.downloader.retry_failed_batch(&batch_id, true) {
+        Ok(batch) => Json(batch).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_clear_finished_downloads(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    Json(app_state.downloader.clear_finished()).into_response()
+}
+
+async fn api_download_events(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let mut rx = app_state.downloader.subscribe();
+    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(256);
+
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(batch) => {
+                    let payload =
+                        serde_json::to_string(&batch).unwrap_or_else(|_| "{}".to_string());
+                    if sse_tx.send(Ok(Event::default().data(payload))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let stream = ReceiverStream::new(sse_rx);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response()
+}
+
+async fn api_download_tools_status(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    Json(app_state.download_tools.refresh_all_async().await).into_response()
 }
 
 fn resolve_safe_asset_path(canon_dist: &Path, req_path: &str) -> Option<PathBuf> {

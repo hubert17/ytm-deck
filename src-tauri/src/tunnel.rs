@@ -1313,7 +1313,7 @@ pub fn classify_tunnel_error(line: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-mod win_job {
+pub(crate) mod win_job {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::JobObjects::{

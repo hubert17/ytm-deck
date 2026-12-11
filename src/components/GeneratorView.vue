@@ -1,14 +1,20 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { BookmarkPlus, Check, Loader2, RefreshCw, RotateCcw, Search, Sparkles, X } from '@lucide/vue';
+import { BookmarkPlus, Check, FolderOpen, Loader2, RefreshCw, RotateCcw, Search, Sparkles, X } from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import ResolveReviewTable from '@/components/ResolveReviewTable.vue';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
+import { isDesktopHostRef, pickDownloadFolder } from '@/services/platform.ts';
+import { joinPreviewPath } from '@/utils/downloadPaths.ts';
 import { previewTracklist } from '@/utils/parserPreview.ts';
 import { useConfirmAction, useTransientFlag } from '@/utils/useTransientFlag.ts';
+
+const emit = defineEmits<{
+  (e: 'navigateDownloads'): void;
+}>();
 
 const gen = useGeneratorStore();
 const playlistStore = usePlaylistStore();
@@ -70,6 +76,20 @@ function handlePlaylistSelect(e: Event) {
   const found = playlistStore.playlists.find((p) => p.id === id);
   if (found) {
     gen.setAppendTarget(found.id, found.title, found.itemCount);
+  }
+}
+
+const defaultDownloadPreview = computed(() => {
+  const base = authStore.settingsView?.resolvedDownloadBaseDir ?? '';
+  return joinPreviewPath(base, gen.effectivePlaylistTitle);
+});
+
+async function handleBrowseFolder() {
+  const chosen = await pickDownloadFolder(
+    gen.customDownloadDir.trim() || defaultDownloadPreview.value
+  );
+  if (chosen) {
+    gen.customDownloadDir = chosen;
   }
 }
 </script>
@@ -188,6 +208,48 @@ function handlePlaylistSelect(e: Event) {
         </div>
       </div>
 
+      <!-- OPUS Download Folder -->
+      <div class="space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <label class="text-xs font-medium text-[var(--muted-foreground)]">
+            OPUS Download Folder (stores <code class="font-mono">.opus</code> audio + relative <code class="font-mono">.m3u8</code>)
+          </label>
+          <span
+            v-if="!isDesktopHostRef"
+            class="text-[11px] text-[var(--muted-foreground)]"
+          >
+            Saved on desktop host inside base Music folder
+          </span>
+        </div>
+
+        <div v-if="isDesktopHostRef" class="flex flex-wrap items-center gap-2">
+          <input
+            v-model="gen.customDownloadDir"
+            type="text"
+            :placeholder="defaultDownloadPreview"
+            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+          />
+          <Button variant="outline" size="sm" @click="handleBrowseFolder">
+            <FolderOpen class="h-3.5 w-3.5" />
+            Browse
+          </Button>
+          <Button
+            v-if="gen.customDownloadDir.trim()"
+            variant="ghost"
+            size="sm"
+            @click="gen.customDownloadDir = ''"
+          >
+            Reset
+          </Button>
+        </div>
+        <div
+          v-else
+          class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/50 px-3.5 py-2 font-mono text-xs text-[var(--muted-foreground)] truncate"
+        >
+          {{ defaultDownloadPreview }}
+        </div>
+      </div>
+
       <!-- Song List Editor -->
       <div class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -266,6 +328,6 @@ function handlePlaylistSelect(e: Event) {
       </div>
     </section>
 
-    <ResolveReviewTable />
+    <ResolveReviewTable @navigate-downloads="emit('navigateDownloads')" />
   </div>
 </template>

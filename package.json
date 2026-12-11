@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "test": "node --experimental-strip-types --test tests/parserPreview.test.ts tests/tunnelToken.test.ts tests/webBackend.test.ts",
+    "test": "node --experimental-strip-types --test tests/parserPreview.test.ts tests/tunnelToken.test.ts tests/webBackend.test.ts tests/downloadPaths.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

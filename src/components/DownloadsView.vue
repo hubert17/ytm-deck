@@ -1,0 +1,483 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FileAudio,
+  FolderOpen,
+  ListMusic,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  Wrench,
+  X,
+  XCircle,
+} from '@lucide/vue';
+import Button from '@/components/ui/Button.vue';
+import Badge from '@/components/ui/Badge.vue';
+import Progress from '@/components/ui/Progress.vue';
+import { useAuthStore } from '@/stores/authStore.ts';
+import { useDownloadStore } from '@/stores/downloadStore.ts';
+import {
+  isDesktopHostRef,
+  revealDownloadFolder,
+  type DownloadBatchSnapshot,
+  type DownloadBatchStatus,
+  type DownloadTrackState,
+  type DownloadTrackStatus,
+} from '@/services/platform.ts';
+
+const emit = defineEmits<{
+  (e: 'navigateGenerator'): void;
+}>();
+
+const authStore = useAuthStore();
+const downloadStore = useDownloadStore();
+const expandedBatches = ref<Record<string, boolean>>({});
+const batchFilter = ref<Record<string, 'all' | 'active' | 'failed' | 'done'>>({});
+
+const currentConcurrency = computed(() => authStore.settingsView?.settings.downloadConcurrency ?? 4);
+
+async function handleConcurrencyChange(e: Event) {
+  const nextVal = Math.min(8, Math.max(1, Number((e.target as HTMLSelectElement).value) || 4));
+  const current = authStore.settingsView?.settings;
+  if (!current) return;
+  try {
+    await authStore.saveSettings({
+      settings: {
+        ...current,
+        downloadConcurrency: nextVal,
+      },
+    });
+  } catch (err) {
+    downloadStore.actionError = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function activeTrackCount(batch: DownloadBatchSnapshot): number {
+  return batch.tracks.filter(
+    (t) => t.status === 'downloading' || t.status === 'postProcessing'
+  ).length;
+}
+
+function trackSortRank(status: DownloadTrackStatus): number {
+  switch (status) {
+    case 'downloading':
+    case 'postProcessing':
+      return 0;
+    case 'failed':
+      return 1;
+    case 'queued':
+      return 2;
+    case 'completed':
+    case 'skippedExisting':
+    case 'canceled':
+      return 3;
+  }
+}
+
+function getBatchFilter(batchId: string): 'all' | 'active' | 'failed' | 'done' {
+  return batchFilter.value[batchId] ?? 'all';
+}
+
+function setBatchFilter(batchId: string, tab: 'all' | 'active' | 'failed' | 'done') {
+  batchFilter.value[batchId] = tab;
+}
+
+function visibleTracks(batch: DownloadBatchSnapshot): DownloadTrackState[] {
+  const filter = getBatchFilter(batch.id);
+  const filtered = batch.tracks.filter((tr) => {
+    if (filter === 'active') {
+      return tr.status === 'downloading' || tr.status === 'postProcessing' || tr.status === 'queued';
+    }
+    if (filter === 'failed') {
+      return tr.status === 'failed' || tr.status === 'canceled';
+    }
+    if (filter === 'done') {
+      return tr.status === 'completed' || tr.status === 'skippedExisting';
+    }
+    return true;
+  });
+  return [...filtered].sort((a, b) => trackSortRank(a.status) - trackSortRank(b.status));
+}
+
+const missingTools = computed(() => {
+  const st = downloadStore.toolsStatus;
+  if (!st) return [];
+  const missing: string[] = [];
+  if (!st.ytdlp.installed) missing.push('yt-dlp');
+  if (!st.ffmpeg.installed) missing.push('ffmpeg');
+  if (!st.deno.installed) missing.push('deno');
+  return missing;
+});
+
+function isExpanded(batch: DownloadBatchSnapshot): boolean {
+  if (batch.id in expandedBatches.value) {
+    return expandedBatches.value[batch.id];
+  }
+  return (
+    batch.status === 'preparingTools' ||
+    batch.status === 'running' ||
+    batch.failedCount > 0
+  );
+}
+
+function toggleExpand(batch: DownloadBatchSnapshot) {
+  expandedBatches.value[batch.id] = !isExpanded(batch);
+}
+
+function batchProgressCount(batch: DownloadBatchSnapshot): number {
+  return batch.completedCount + batch.skippedCount + batch.failedCount;
+}
+
+function batchStatusLabel(status: DownloadBatchStatus): string {
+  switch (status) {
+    case 'preparingTools':
+      return 'Preparing Tools...';
+    case 'running':
+      return 'Downloading OPUS';
+    case 'completed':
+      return 'Completed';
+    case 'completedWithErrors':
+      return 'Completed with Errors';
+    case 'canceled':
+      return 'Canceled';
+    case 'failed':
+      return 'Failed';
+  }
+}
+
+function batchBadgeTone(status: DownloadBatchStatus): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+  switch (status) {
+    case 'preparingTools':
+    case 'running':
+      return 'accent';
+    case 'completed':
+      return 'success';
+    case 'completedWithErrors':
+    case 'canceled':
+      return 'warning';
+    case 'failed':
+      return 'danger';
+  }
+}
+
+function trackStatusLabel(status: DownloadTrackStatus): string {
+  switch (status) {
+    case 'queued':
+      return 'Queued';
+    case 'downloading':
+      return 'Downloading';
+    case 'postProcessing':
+      return 'Remux & Tagging';
+    case 'completed':
+      return 'Done';
+    case 'skippedExisting':
+      return 'Skipped (Exists)';
+    case 'failed':
+      return 'Failed';
+    case 'canceled':
+      return 'Canceled';
+  }
+}
+
+function trackBadgeTone(status: DownloadTrackStatus): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+  switch (status) {
+    case 'queued':
+      return 'neutral';
+    case 'downloading':
+    case 'postProcessing':
+      return 'accent';
+    case 'completed':
+      return 'success';
+    case 'skippedExisting':
+    case 'canceled':
+      return 'warning';
+    case 'failed':
+      return 'danger';
+  }
+}
+
+function m3u8Filename(m3u8Path: string | null): string {
+  if (!m3u8Path) return '';
+  const parts = m3u8Path.split(/[\\/]/);
+  return parts[parts.length - 1] || m3u8Path;
+}
+
+async function openFolder(path: string) {
+  try {
+    await revealDownloadFolder(path);
+  } catch (e) {
+    downloadStore.actionError = e instanceof Error ? e.message : String(e);
+  }
+}
+</script>
+
+<template>
+  <div class="space-y-5">
+    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-5 shadow-xs space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-base font-semibold">Offline OPUS Downloads &amp; M3U8 Playlists</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">
+            Best-quality native OPUS audio with embedded metadata, square cover art, and relative-path <code class="font-mono">.m3u8</code> playlists.
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]">
+            <span>Concurrency:</span>
+            <select
+              :value="currentConcurrency"
+              aria-label="Concurrent downloads"
+              class="rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs font-medium text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              @change="handleConcurrencyChange"
+            >
+              <option :value="1">1</option>
+              <option :value="2">2</option>
+              <option :value="3">3</option>
+              <option :value="4">4 (Default)</option>
+              <option :value="6">6</option>
+              <option :value="8">8 (Fast)</option>
+            </select>
+          </label>
+          <Button variant="outline" size="sm" @click="downloadStore.refreshBatches">
+            <RefreshCw class="h-3.5 w-3.5" />
+            Refresh
+          </Button>
+          <Button
+            v-if="downloadStore.finishedBatchCount > 0"
+            variant="ghost"
+            size="sm"
+            @click="downloadStore.clearFinished"
+          >
+            <Trash2 class="h-3.5 w-3.5" />
+            Clear Finished
+          </Button>
+        </div>
+      </div>
+
+      <!-- Tools Readiness Banner -->
+      <div
+        v-if="downloadStore.toolsStatus && !downloadStore.toolsStatus.ready"
+        class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs"
+      >
+        <div class="flex items-start gap-2.5">
+          <Wrench class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div class="space-y-0.5">
+            <div class="font-semibold text-amber-800 dark:text-amber-200">
+              Download tools missing: {{ missingTools.join(', ') }}
+            </div>
+            <div class="text-[var(--muted-foreground)]">
+              YTM-Deck auto-installs SHA-256 verified <code class="font-mono">yt-dlp</code>, <code class="font-mono">ffmpeg</code>, and <code class="font-mono">deno</code> on your first download, or you can install them now.
+            </div>
+          </div>
+        </div>
+
+        <Button
+          v-if="isDesktopHostRef"
+          size="sm"
+          :disabled="downloadStore.installingTools"
+          @click="downloadStore.installTools(null)"
+        >
+          <Loader2 v-if="downloadStore.installingTools" class="h-3.5 w-3.5 animate-spin" />
+          <Download v-else class="h-3.5 w-3.5" />
+          {{ downloadStore.installingTools ? 'Installing Tools...' : 'Install Required Tools' }}
+        </Button>
+      </div>
+
+      <!-- Error Banner -->
+      <div
+        v-if="downloadStore.actionError"
+        class="flex items-start justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400"
+      >
+        <span>{{ downloadStore.actionError }}</span>
+        <button
+          type="button"
+          aria-label="Dismiss error"
+          class="shrink-0 rounded p-0.5 hover:bg-red-500/20 cursor-pointer"
+          @click="downloadStore.actionError = null"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <!-- Empty State -->
+      <div
+        v-if="downloadStore.batches.length === 0"
+        class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-8 text-center space-y-3"
+      >
+        <FileAudio class="mx-auto h-8 w-8 text-[var(--muted-foreground)]" />
+        <div class="space-y-1">
+          <div class="text-sm font-medium">No OPUS downloads yet</div>
+          <p class="text-xs text-[var(--muted-foreground)]">
+            Resolve songs in Generator (no Google sign-in needed!) and click <strong>Download OPUS</strong>, or download any playlist from <strong>My Playlists</strong>.
+          </p>
+        </div>
+        <Button variant="outline" size="sm" @click="emit('navigateGenerator')">
+          Go to Generator
+        </Button>
+      </div>
+
+      <!-- Batch Cards -->
+      <div v-else class="space-y-3">
+        <div
+          v-for="batch in downloadStore.batches"
+          :key="batch.id"
+          class="rounded-xl border border-[var(--border)] bg-[var(--background)] p-4 space-y-3"
+        >
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div class="min-w-0 space-y-1.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-semibold text-sm">{{ batch.playlistName }}</span>
+                <Badge :tone="batchBadgeTone(batch.status)">
+                  <Loader2
+                    v-if="batch.status === 'preparingTools' || batch.status === 'running'"
+                    class="h-3 w-3 animate-spin"
+                  />
+                  <CheckCircle2 v-else-if="batch.status === 'completed'" class="h-3 w-3" />
+                  <AlertTriangle
+                    v-else-if="batch.status === 'completedWithErrors' || batch.status === 'canceled'"
+                    class="h-3 w-3"
+                  />
+                  <XCircle v-else class="h-3 w-3" />
+                  {{ batchStatusLabel(batch.status) }}
+                </Badge>
+                <Badge v-if="activeTrackCount(batch) > 0" tone="accent">
+                  {{ activeTrackCount(batch) }} downloading now
+                </Badge>
+                <Badge tone="neutral">
+                  {{ batch.completedCount }} new · {{ batch.skippedCount }} skipped
+                  <template v-if="batch.failedCount > 0">
+                    · {{ batch.failedCount }} failed
+                  </template>
+                  / {{ batch.totalTracks }}
+                </Badge>
+                <Badge v-if="batch.m3u8Path" tone="success">
+                  <ListMusic class="h-3 w-3" />
+                  {{ m3u8Filename(batch.m3u8Path) }}
+                </Badge>
+              </div>
+              <div class="text-[11px] font-mono text-[var(--muted-foreground)] truncate" :title="batch.targetDir">
+                {{ batch.targetDir }}
+              </div>
+              <div v-if="batch.error" class="text-xs text-red-600 dark:text-red-400">
+                {{ batch.error }}
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                v-if="isDesktopHostRef"
+                variant="outline"
+                size="sm"
+                @click="openFolder(batch.targetDir)"
+              >
+                <FolderOpen class="h-3.5 w-3.5" />
+                Open Folder
+              </Button>
+              <Button
+                v-if="batch.status === 'preparingTools' || batch.status === 'running'"
+                variant="danger"
+                size="sm"
+                @click="downloadStore.cancelBatch(batch.id)"
+              >
+                <X class="h-3.5 w-3.5" />
+                Cancel
+              </Button>
+              <Button
+                v-else-if="batch.failedCount > 0 || batch.status === 'canceled'"
+                variant="secondary"
+                size="sm"
+                @click="downloadStore.retryFailed(batch.id)"
+              >
+                <RotateCcw class="h-3.5 w-3.5" />
+                Retry Failed
+              </Button>
+              <Button variant="ghost" size="sm" @click="toggleExpand(batch)">
+                <ChevronDown v-if="isExpanded(batch)" class="h-3.5 w-3.5" />
+                <ChevronRight v-else class="h-3.5 w-3.5" />
+                Tracks ({{ batch.tracks.length }})
+              </Button>
+            </div>
+          </div>
+
+          <Progress
+            :value="batchProgressCount(batch)"
+            :max="Math.max(1, batch.totalTracks)"
+            :tone="batch.status === 'completed' ? 'success' : 'primary'"
+          />
+
+          <!-- Per-track List -->
+          <div v-if="isExpanded(batch)" class="space-y-2">
+            <div v-if="batch.tracks.length > 10" class="flex flex-wrap items-center gap-1.5">
+              <button
+                v-for="tab in (['all', 'active', 'failed', 'done'] as const)"
+                :key="tab"
+                type="button"
+                :class="[
+                  'rounded-md px-2.5 py-1 text-[11px] font-medium capitalize cursor-pointer transition-colors',
+                  getBatchFilter(batch.id) === tab
+                    ? 'bg-[var(--primary)] text-white'
+                    : 'bg-[var(--muted)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+                ]"
+                @click="setBatchFilter(batch.id, tab)"
+              >
+                {{ tab }}
+              </button>
+            </div>
+
+            <div class="divide-y divide-[var(--border)] rounded-lg border border-[var(--border)] bg-[var(--card)] max-h-96 overflow-y-auto">
+              <div
+                v-for="tr in visibleTracks(batch)"
+                :key="tr.videoId"
+                class="flex flex-col gap-1.5 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div class="min-w-0 flex-1 space-y-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-medium truncate">{{ tr.title }}</span>
+                    <span class="text-[var(--muted-foreground)]">by {{ tr.artist }}</span>
+                  </div>
+                  <div v-if="tr.filename" class="font-mono text-[11px] text-[var(--muted-foreground)] truncate">
+                    {{ tr.filename }}
+                  </div>
+                  <Progress
+                    v-if="tr.status === 'downloading' || tr.status === 'postProcessing'"
+                    :value="tr.status === 'postProcessing' ? 100 : tr.percent"
+                    :max="100"
+                    class="max-w-xs"
+                  />
+                  <div v-if="tr.error" class="text-[11px] text-red-600 dark:text-red-400">
+                    {{ tr.error }}
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-2 shrink-0">
+                  <span
+                    v-if="tr.status === 'downloading'"
+                    class="font-mono text-[11px] text-[var(--muted-foreground)]"
+                  >
+                    {{ Math.round(tr.percent) }}%
+                    <template v-if="tr.speed"> · {{ tr.speed }}</template>
+                    <template v-if="tr.eta"> · ETA {{ tr.eta }}</template>
+                  </span>
+                  <Badge :tone="trackBadgeTone(tr.status)">
+                    <Loader2
+                      v-if="tr.status === 'downloading' || tr.status === 'postProcessing'"
+                      class="h-3 w-3 animate-spin"
+                    />
+                    {{ trackStatusLabel(tr.status) }}
+                  </Badge>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</template>

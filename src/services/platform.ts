@@ -217,6 +217,9 @@ export interface AppSettings {
   dailyQuotaLimit: number;
   matchCacheTtlDays: number;
   defaultPrivacy: PlaylistPrivacy;
+  downloadBaseDir?: string | null;
+  downloadConcurrency?: number;
+  downloadCookiesPath?: string | null;
 }
 
 export interface PublicSettingsView {
@@ -225,6 +228,93 @@ export interface PublicSettingsView {
   googleClientIdMasked: string | null;
   hasGoogleClientSecret: boolean;
   matchCacheCount: number;
+  resolvedDownloadBaseDir: string;
+  defaultDownloadBaseDir: string;
+  hasCookiesFile: boolean;
+}
+
+export interface DownloadTrackInput {
+  videoId: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  durationSec?: number | null;
+  thumbnailUrl?: string | null;
+}
+
+export interface StartDownloadRequest {
+  playlistName: string;
+  targetDirOverride?: string | null;
+  appendMode?: boolean;
+  tracks: DownloadTrackInput[];
+}
+
+export type DownloadTrackStatus =
+  | 'queued'
+  | 'downloading'
+  | 'postProcessing'
+  | 'completed'
+  | 'skippedExisting'
+  | 'failed'
+  | 'canceled';
+
+export interface DownloadTrackState {
+  videoId: string;
+  title: string;
+  artist: string;
+  album: string | null;
+  durationSec: number | null;
+  filename: string;
+  status: DownloadTrackStatus;
+  percent: number;
+  speed: string | null;
+  eta: string | null;
+  error: string | null;
+}
+
+export type DownloadBatchStatus =
+  | 'preparingTools'
+  | 'running'
+  | 'completed'
+  | 'completedWithErrors'
+  | 'canceled'
+  | 'failed';
+
+export interface DownloadBatchSnapshot {
+  id: string;
+  playlistName: string;
+  targetDir: string;
+  m3u8Path: string | null;
+  appendMode: boolean;
+  status: DownloadBatchStatus;
+  createdAt: string;
+  finishedAt: string | null;
+  totalTracks: number;
+  completedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  tracks: DownloadTrackState[];
+  error: string | null;
+}
+
+export interface ToolBinaryStatus {
+  name: string;
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+  source: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  downloading: boolean;
+  downloadProgressPct: number | null;
+  lastError: string | null;
+}
+
+export interface DownloadToolsStatus {
+  ytdlp: ToolBinaryStatus;
+  ffmpeg: ToolBinaryStatus;
+  deno: ToolBinaryStatus;
+  ready: boolean;
 }
 
 export interface SaveDraftInput {
@@ -266,6 +356,20 @@ export interface YtmDeckTransport {
   getSettings(): Promise<PublicSettingsView>;
   saveSettings(input: UpdateSettingsInput): Promise<PublicSettingsView>;
   clearMatchCache(): Promise<void>;
+  getDownloadToolsStatus(): Promise<DownloadToolsStatus>;
+  installDownloadTools(tool?: string | null): Promise<DownloadToolsStatus>;
+  checkDownloadToolsUpdates(force: boolean): Promise<DownloadToolsStatus>;
+  listDownloads(): Promise<DownloadBatchSnapshot[]>;
+  startDownloadBatch(req: StartDownloadRequest): Promise<DownloadBatchSnapshot>;
+  startPlaylistDownload(
+    playlistId: string,
+    playlistTitle: string,
+    targetDirOverride?: string | null
+  ): Promise<DownloadBatchSnapshot>;
+  cancelDownloadBatch(batchId: string): Promise<DownloadBatchSnapshot>;
+  retryFailedDownloads(batchId: string): Promise<DownloadBatchSnapshot>;
+  clearFinishedDownloads(): Promise<DownloadBatchSnapshot[]>;
+  subscribeDownloads(onBatch: (batch: DownloadBatchSnapshot) => void): Promise<() => void>;
 }
 
 export function isTauriRuntime(): boolean {
@@ -300,6 +404,23 @@ export async function openExternalUrl(url: string): Promise<void> {
   } else {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
+}
+
+export async function pickDownloadFolder(defaultPath?: string | null): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>('pick_download_folder_cmd', {
+    defaultPath: defaultPath ?? null,
+  });
+}
+
+export async function pickCookiesFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>('pick_cookies_file_cmd');
+}
+
+export async function revealDownloadFolder(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('reveal_download_folder_cmd', { path });
 }
 
 async function runDesktopJob<T>(
@@ -396,6 +517,32 @@ const desktopTransport: YtmDeckTransport = {
       googleClientSecret: input.googleClientSecret ?? null,
     }),
   clearMatchCache: () => invoke<void>('clear_match_cache_cmd'),
+  getDownloadToolsStatus: () => invoke<DownloadToolsStatus>('get_download_tools_status_cmd'),
+  installDownloadTools: (tool) =>
+    invoke<DownloadToolsStatus>('install_download_tools_cmd', { tool: tool ?? null }),
+  checkDownloadToolsUpdates: (force) =>
+    invoke<DownloadToolsStatus>('check_download_tools_updates_cmd', { force }),
+  listDownloads: () => invoke<DownloadBatchSnapshot[]>('list_downloads_cmd'),
+  startDownloadBatch: (request) =>
+    invoke<DownloadBatchSnapshot>('start_download_batch_cmd', { request }),
+  startPlaylistDownload: (playlistId, playlistTitle, targetDirOverride) =>
+    invoke<DownloadBatchSnapshot>('start_playlist_download_cmd', {
+      playlistId,
+      playlistTitle,
+      targetDirOverride: targetDirOverride ?? null,
+    }),
+  cancelDownloadBatch: (batchId) =>
+    invoke<DownloadBatchSnapshot>('cancel_download_batch_cmd', { batchId }),
+  retryFailedDownloads: (batchId) =>
+    invoke<DownloadBatchSnapshot>('retry_failed_downloads_cmd', { batchId }),
+  clearFinishedDownloads: () =>
+    invoke<DownloadBatchSnapshot[]>('clear_finished_downloads_cmd'),
+  subscribeDownloads: async (onBatch) => {
+    const unlisten = await listen<DownloadBatchSnapshot>('download-updated', (ev) => {
+      onBatch(ev.payload);
+    });
+    return unlisten;
+  },
 };
 
 export function getTransport(): YtmDeckTransport {

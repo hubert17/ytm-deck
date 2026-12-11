@@ -1,6 +1,6 @@
 use crate::models::{
-    AppSettings, DraftPlaylist, MatchCacheFile, QuotaLedger, QuotaSnapshot, RunHistoryEntry,
-    SecretsData,
+    AppSettings, DownloadBatchSnapshot, DraftPlaylist, MatchCacheFile, QuotaLedger, QuotaSnapshot,
+    RunHistoryEntry, SecretsData,
 };
 use crate::quota::{normalize_ledger_for_today, snapshot_from_ledger};
 use serde::de::DeserializeOwned;
@@ -45,6 +45,24 @@ pub fn default_app_data_dir() -> PathBuf {
     }
 
     env::temp_dir().join("YTM-Deck")
+}
+
+pub fn default_music_download_dir_fallback() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = env::var("USERPROFILE") {
+            return PathBuf::from(profile).join("Music").join("ytm-deck");
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join("Music").join("ytm-deck");
+        }
+    }
+
+    default_app_data_dir().join("music")
 }
 
 pub fn now_epoch_secs() -> i64 {
@@ -205,6 +223,29 @@ impl AppStorage {
 
     pub fn clear_match_cache(&self) -> std::io::Result<()> {
         self.save_match_cache(&MatchCacheFile::default())
+    }
+
+    pub fn load_download_batches(&self) -> Vec<DownloadBatchSnapshot> {
+        self.read_json_or_default("downloads-history.json")
+    }
+
+    pub fn save_download_batches(&self, batches: &[DownloadBatchSnapshot]) -> std::io::Result<()> {
+        self.write_json_atomic("downloads-history.json", &batches, false)
+    }
+
+    pub fn upsert_download_batch(
+        &self,
+        batch: DownloadBatchSnapshot,
+    ) -> std::io::Result<Vec<DownloadBatchSnapshot>> {
+        let mut batches = self.load_download_batches();
+        if let Some(existing) = batches.iter_mut().find(|b| b.id == batch.id) {
+            *existing = batch;
+        } else {
+            batches.insert(0, batch);
+        }
+        batches.truncate(50);
+        self.save_download_batches(&batches)?;
+        Ok(batches)
     }
 }
 

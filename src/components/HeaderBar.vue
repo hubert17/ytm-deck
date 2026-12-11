@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import {
   Disc3,
+  Download,
   Globe,
   History,
   ListMusic,
@@ -16,12 +17,13 @@ import {
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import { useAuthStore } from '@/stores/authStore.ts';
+import { useDownloadStore } from '@/stores/downloadStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useWebServerStore } from '@/stores/webServerStore.ts';
 import { isDesktopHostRef } from '@/services/platform.ts';
 import type { ThemePreference } from '@/utils/theme.ts';
 
-export type ActiveTab = 'generator' | 'playlists' | 'history';
+export type ActiveTab = 'generator' | 'playlists' | 'downloads' | 'history';
 
 defineProps<{
   activeTab: ActiveTab;
@@ -36,6 +38,7 @@ const emit = defineEmits<{
 }>();
 
 const authStore = useAuthStore();
+const downloadStore = useDownloadStore();
 const playlistStore = usePlaylistStore();
 const webStore = useWebServerStore();
 
@@ -102,6 +105,26 @@ const webBadgeDotClass = computed(() => {
           >
             <ListMusic class="h-3.5 w-3.5" />
             My Playlists
+          </button>
+          <button
+            type="button"
+            :class="[
+              'flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+              activeTab === 'downloads'
+                ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs'
+                : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+            ]"
+            @click="emit('update:activeTab', 'downloads')"
+          >
+            <Download class="h-3.5 w-3.5" />
+            Downloads
+            <span
+              v-if="downloadStore.activeBatchCount > 0"
+              class="inline-flex items-center gap-1 rounded-full bg-rose-600 px-1.5 py-0.2 text-[10px] font-semibold text-white"
+            >
+              <span class="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+              {{ downloadStore.activeBatchCount }}
+            </span>
           </button>
           <button
             type="button"

@@ -1,20 +1,23 @@
 <script setup lang="ts">
 import { onMounted } from 'vue';
-import { ExternalLink, ListMusic, Plus, RefreshCw, X } from '@lucide/vue';
+import { Download, ExternalLink, ListMusic, Loader2, Plus, RefreshCw, X } from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
+import { useDownloadStore } from '@/stores/downloadStore.ts';
 import { openExternalUrl, type YouTubePlaylistSummary } from '@/services/platform.ts';
 
 const emit = defineEmits<{
   (e: 'navigateGenerator'): void;
+  (e: 'navigateDownloads'): void;
 }>();
 
 const playlistStore = usePlaylistStore();
 const generatorStore = useGeneratorStore();
 const authStore = useAuthStore();
+const downloadStore = useDownloadStore();
 
 onMounted(() => {
   if (authStore.status.connected && playlistStore.playlists.length === 0) {
@@ -25,6 +28,15 @@ onMounted(() => {
 function appendToPlaylist(pl: YouTubePlaylistSummary) {
   generatorStore.setAppendTarget(pl.id, pl.title, pl.itemCount);
   emit('navigateGenerator');
+}
+
+async function downloadPlaylistOpus(pl: YouTubePlaylistSummary) {
+  try {
+    await downloadStore.downloadExistingPlaylist(pl.id, pl.title);
+    emit('navigateDownloads');
+  } catch (e) {
+    playlistStore.playlistsError = e instanceof Error ? e.message : String(e);
+  }
 }
 </script>
 
@@ -110,10 +122,20 @@ function appendToPlaylist(pl: YouTubePlaylistSummary) {
           </div>
         </div>
 
-        <div class="flex items-center justify-end gap-2 pt-1">
+        <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
           <Button variant="ghost" size="sm" @click="openExternalUrl(pl.url)">
             <ExternalLink class="h-3.5 w-3.5" />
             Open
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="downloadStore.startingPlaylistId === pl.id"
+            @click="downloadPlaylistOpus(pl)"
+          >
+            <Loader2 v-if="downloadStore.startingPlaylistId === pl.id" class="h-3.5 w-3.5 animate-spin" />
+            <Download v-else class="h-3.5 w-3.5" />
+            Download OPUS
           </Button>
           <Button variant="secondary" size="sm" @click="appendToPlaylist(pl)">
             <Plus class="h-3.5 w-3.5" />

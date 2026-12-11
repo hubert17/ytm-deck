@@ -1,5 +1,7 @@
 import { ref } from 'vue';
 import type {
+  DownloadBatchSnapshot,
+  DownloadToolsStatus,
   DraftPlaylist,
   GoogleAuthStatus,
   JobEvent,
@@ -12,6 +14,7 @@ import type {
   ResolveResult,
   RunHistoryEntry,
   SaveDraftInput,
+  StartDownloadRequest,
   UpdateSettingsInput,
   YouTubePlaylistItemSummary,
   YouTubePlaylistSummary,
@@ -239,5 +242,44 @@ export const webTransport: YtmDeckTransport = {
     }),
   clearMatchCache: async () => {
     await apiJson('/api/cache/matches', { method: 'DELETE' });
+  },
+  getDownloadToolsStatus: () => apiJson<DownloadToolsStatus>('/api/downloads/tools'),
+  installDownloadTools: () =>
+    Promise.reject(new Error('Installing or updating binaries is only available in the desktop app.')),
+  checkDownloadToolsUpdates: () => apiJson<DownloadToolsStatus>('/api/downloads/tools'),
+  listDownloads: () => apiJson<DownloadBatchSnapshot[]>('/api/downloads'),
+  startDownloadBatch: (req: StartDownloadRequest) =>
+    apiJson<DownloadBatchSnapshot>('/api/downloads/start', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  startPlaylistDownload: (playlistId, playlistTitle) =>
+    apiJson<DownloadBatchSnapshot>(`/api/downloads/playlist/${encodeURIComponent(playlistId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ playlistTitle }),
+    }),
+  cancelDownloadBatch: (batchId) =>
+    apiJson<DownloadBatchSnapshot>(`/api/downloads/${encodeURIComponent(batchId)}/cancel`, {
+      method: 'POST',
+    }),
+  retryFailedDownloads: (batchId) =>
+    apiJson<DownloadBatchSnapshot>(`/api/downloads/${encodeURIComponent(batchId)}/retry`, {
+      method: 'POST',
+    }),
+  clearFinishedDownloads: () =>
+    apiJson<DownloadBatchSnapshot[]>('/api/downloads/finished', { method: 'DELETE' }),
+  subscribeDownloads: async (onBatch) => {
+    const source = new EventSource('/api/downloads/events', { withCredentials: true });
+    source.onmessage = (msg) => {
+      try {
+        const batch = JSON.parse(msg.data) as DownloadBatchSnapshot;
+        onBatch(batch);
+      } catch {
+        // ignore malformed payload
+      }
+    };
+    return () => {
+      source.close();
+    };
   },
 };

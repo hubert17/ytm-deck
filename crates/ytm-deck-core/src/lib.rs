@@ -1,4 +1,5 @@
 pub mod innertube;
+pub mod m3u;
 pub mod matcher;
 pub mod models;
 pub mod parser;

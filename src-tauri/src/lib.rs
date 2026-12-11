@@ -1,27 +1,34 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use ytm_deck_core::innertube::InnerTubeClient;
 use ytm_deck_core::models::{
-    AppSettings, DraftPlaylist, GoogleAuthStatus, JobEvent, PlaylistPrivacy,
-    PublicSettingsView, PublishRequest, QuotaSnapshot, ResolveRequest, ResolvedTrackRow,
-    RunHistoryEntry, YouTubePlaylistItemSummary, YouTubePlaylistSummary,
+    AppSettings, DownloadBatchSnapshot, DownloadToolsStatus, DownloadTrackInput, DraftPlaylist,
+    GoogleAuthStatus, JobEvent, PlaylistPrivacy, PublicSettingsView, PublishRequest, QuotaSnapshot,
+    ResolveRequest, ResolvedTrackRow, RunHistoryEntry, StartDownloadRequest,
+    YouTubePlaylistItemSummary, YouTubePlaylistSummary,
 };
-use ytm_deck_core::storage::{now_epoch_secs, AppStorage};
+use ytm_deck_core::storage::{default_music_download_dir_fallback, now_epoch_secs, AppStorage};
 use ytm_deck_core::youtube_api::{
     build_authorization_url, generate_pkce_pair, YouTubeApiClient,
 };
 
+mod download_tools;
+mod downloader;
 mod tray;
 mod tunnel;
 mod tunnel_config;
 mod web_server;
 
+use download_tools::DownloadToolsManager;
+use downloader::DownloadManager;
 use tunnel::{TunnelBinaryInfo, TunnelManager};
 use tunnel_config::{
     app_runtime_dir, load_tunnel_config, load_tunnel_token, save_tunnel_config, save_tunnel_token,
@@ -46,6 +53,8 @@ pub struct AppState {
     pub innertube: InnerTubeClient,
     pub youtube: YouTubeApiClient,
     pub tunnel: TunnelManager,
+    pub download_tools: Arc<DownloadToolsManager>,
+    pub downloader: Arc<DownloadManager>,
     pub web_host: WebHostController,
     pub jobs: Arc<Mutex<HashMap<String, JobChannel>>>,
     pub pending_oauth: Arc<Mutex<HashMap<String, PendingOAuthSession>>>,
@@ -75,8 +84,29 @@ pub(crate) fn mask_client_id(id: &str) -> Option<String> {
     Some(format!("{prefix}...{suffix}"))
 }
 
-pub(crate) fn build_public_settings_view(storage: &AppStorage) -> PublicSettingsView {
-    let settings = storage.load_settings();
+pub(crate) fn build_public_settings_view(
+    storage: &AppStorage,
+    default_music_dir: &Path,
+    mask_host_paths: bool,
+) -> PublicSettingsView {
+    let mut settings = storage.load_settings();
+    settings.download_concurrency = settings.download_concurrency.clamp(1, 8);
+    let resolved_download_base_dir = settings
+        .download_base_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| default_music_dir.to_string_lossy().to_string());
+    let has_cookies_file = settings
+        .download_cookies_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if mask_host_paths {
+        settings.download_cookies_path = None;
+    }
+
     let secrets = storage.load_secrets();
     let cache = storage.load_match_cache();
     PublicSettingsView {
@@ -85,16 +115,36 @@ pub(crate) fn build_public_settings_view(storage: &AppStorage) -> PublicSettings
         google_client_id_masked: mask_client_id(&secrets.google_client_id),
         has_google_client_secret: !secrets.google_client_secret.trim().is_empty(),
         match_cache_count: cache.entries.len(),
+        resolved_download_base_dir,
+        default_download_base_dir: default_music_dir.to_string_lossy().to_string(),
+        has_cookies_file,
     }
 }
 
 pub(crate) fn apply_settings_update(
     storage: &AppStorage,
+    default_music_dir: &Path,
     settings: Option<AppSettings>,
     google_client_id: Option<String>,
     google_client_secret: Option<String>,
+    allow_host_paths: bool,
 ) -> PublicSettingsView {
-    if let Some(s) = settings {
+    if let Some(mut s) = settings {
+        s.download_concurrency = s.download_concurrency.clamp(1, 8);
+        if !allow_host_paths {
+            let existing = storage.load_settings();
+            s.download_base_dir = existing.download_base_dir;
+            s.download_cookies_path = existing.download_cookies_path;
+        } else {
+            s.download_base_dir = s
+                .download_base_dir
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            s.download_cookies_path = s
+                .download_cookies_path
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+        }
         let _ = storage.save_settings(&s);
     }
     if google_client_id.is_some() || google_client_secret.is_some() {
@@ -113,7 +163,31 @@ pub(crate) fn apply_settings_update(
         }
         let _ = storage.save_secrets(&secrets);
     }
-    build_public_settings_view(storage)
+    build_public_settings_view(storage, default_music_dir, !allow_host_paths)
+}
+
+pub(crate) fn playlist_items_to_download_inputs(
+    items: Vec<YouTubePlaylistItemSummary>,
+) -> Vec<DownloadTrackInput> {
+    items
+        .into_iter()
+        .map(|item| {
+            let cleaned_artist = item
+                .channel_title
+                .trim()
+                .strip_suffix(" - Topic")
+                .unwrap_or(item.channel_title.trim())
+                .to_string();
+            DownloadTrackInput {
+                video_id: item.video_id,
+                title: item.title,
+                artist: cleaned_artist,
+                album: None,
+                duration_sec: None,
+                thumbnail_url: item.thumbnail_url,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn start_google_oauth_flow(
@@ -542,7 +616,11 @@ fn get_quota_snapshot_cmd(state: tauri::State<'_, AppState>) -> QuotaSnapshot {
 
 #[tauri::command]
 fn get_settings_cmd(state: tauri::State<'_, AppState>) -> PublicSettingsView {
-    build_public_settings_view(&state.storage)
+    build_public_settings_view(
+        &state.storage,
+        &state.downloader.default_music_dir(),
+        false,
+    )
 }
 
 #[tauri::command]
@@ -552,7 +630,144 @@ fn save_settings_cmd(
     google_client_id: Option<String>,
     google_client_secret: Option<String>,
 ) -> PublicSettingsView {
-    apply_settings_update(&state.storage, settings, google_client_id, google_client_secret)
+    apply_settings_update(
+        &state.storage,
+        &state.downloader.default_music_dir(),
+        settings,
+        google_client_id,
+        google_client_secret,
+        true,
+    )
+}
+
+#[tauri::command]
+async fn get_download_tools_status_cmd(
+    state: tauri::State<'_, AppState>,
+) -> Result<DownloadToolsStatus, String> {
+    Ok(state.download_tools.refresh_all_async().await)
+}
+
+#[tauri::command]
+async fn install_download_tools_cmd(
+    state: tauri::State<'_, AppState>,
+    tool: Option<String>,
+) -> Result<DownloadToolsStatus, String> {
+    state
+        .download_tools
+        .install_or_update(tool.as_deref())
+        .await
+}
+
+#[tauri::command]
+async fn check_download_tools_updates_cmd(
+    state: tauri::State<'_, AppState>,
+    force: bool,
+) -> Result<DownloadToolsStatus, String> {
+    state.download_tools.check_updates(force).await
+}
+
+#[tauri::command]
+async fn pick_download_folder_cmd(
+    app: AppHandle,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut dialog = app.dialog().file();
+    if let Some(dir) = default_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let path = Path::new(dir);
+        if path.is_dir() {
+            dialog = dialog.set_directory(path);
+        } else if let Some(parent) = path.parent() {
+            if parent.is_dir() {
+                dialog = dialog.set_directory(parent);
+            }
+        }
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dialog.pick_folder(move |selected| {
+        let _ = tx.send(selected.map(|fp| fp.to_string()));
+    });
+    rx.await
+        .map_err(|_| "Folder dialog was closed unexpectedly.".to_string())
+}
+
+#[tauri::command]
+async fn pick_cookies_file_cmd(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Cookies Text", &["txt"])
+        .pick_file(move |selected| {
+            let _ = tx.send(selected.map(|fp| fp.to_string()));
+        });
+    rx.await
+        .map_err(|_| "File dialog was closed unexpectedly.".to_string())
+}
+
+#[tauri::command]
+fn reveal_download_folder_cmd(app: AppHandle, path: String) -> Result<(), String> {
+    let p = Path::new(path.trim());
+    if !p.is_dir() {
+        return Err(format!("Folder does not exist yet: {}", p.display()));
+    }
+    app.opener()
+        .open_path(p.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("Failed opening folder: {e}"))
+}
+
+#[tauri::command]
+fn list_downloads_cmd(state: tauri::State<'_, AppState>) -> Vec<DownloadBatchSnapshot> {
+    state.downloader.list_batches()
+}
+
+#[tauri::command]
+fn start_download_batch_cmd(
+    state: tauri::State<'_, AppState>,
+    request: StartDownloadRequest,
+) -> Result<DownloadBatchSnapshot, String> {
+    state.downloader.start_batch(request, false)
+}
+
+#[tauri::command]
+async fn start_playlist_download_cmd(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+    playlist_title: String,
+    target_dir_override: Option<String>,
+) -> Result<DownloadBatchSnapshot, String> {
+    let items = fetch_playlist_items(&state, &playlist_id).await?;
+    let tracks = playlist_items_to_download_inputs(items);
+    let req = StartDownloadRequest {
+        playlist_name: playlist_title,
+        target_dir_override,
+        append_mode: false,
+        tracks,
+    };
+    state.downloader.start_batch(req, false)
+}
+
+#[tauri::command]
+fn cancel_download_batch_cmd(
+    state: tauri::State<'_, AppState>,
+    batch_id: String,
+) -> Result<DownloadBatchSnapshot, String> {
+    state.downloader.cancel_batch(&batch_id)
+}
+
+#[tauri::command]
+fn retry_failed_downloads_cmd(
+    state: tauri::State<'_, AppState>,
+    batch_id: String,
+) -> Result<DownloadBatchSnapshot, String> {
+    state.downloader.retry_failed_batch(&batch_id, false)
+}
+
+#[tauri::command]
+fn clear_finished_downloads_cmd(state: tauri::State<'_, AppState>) -> Vec<DownloadBatchSnapshot> {
+    state.downloader.clear_finished()
 }
 
 #[tauri::command]
@@ -669,13 +884,21 @@ pub fn run() {
     let storage = AppStorage::default_location();
     let tunnel_cfg = load_tunnel_config();
     let bin_dir = app_runtime_dir().join("bin");
-    let tunnel = TunnelManager::new(bin_dir, tunnel_cfg.mode, tunnel_cfg.protocol);
+    let tunnel = TunnelManager::new(bin_dir.clone(), tunnel_cfg.mode, tunnel_cfg.protocol);
+    let download_tools = Arc::new(DownloadToolsManager::new(bin_dir));
+    let downloader = Arc::new(DownloadManager::new(
+        storage.clone(),
+        download_tools.clone(),
+        default_music_download_dir_fallback(),
+    ));
 
     let app_state = AppState {
         storage,
         innertube: InnerTubeClient::new(),
         youtube: YouTubeApiClient::new(),
         tunnel,
+        download_tools,
+        downloader,
         web_host: WebHostController::new(),
         jobs: Arc::new(Mutex::new(HashMap::new())),
         pending_oauth: Arc::new(Mutex::new(HashMap::new())),
@@ -684,10 +907,25 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
         .setup(|app| {
             let app_handle = app.handle().clone();
             let state = app.state::<AppState>();
+
+            if let Ok(audio_dir) = app.path().audio_dir() {
+                state.downloader.set_default_music_dir(audio_dir.join("ytm-deck"));
+            }
+
+            let handle_for_tools = app_handle.clone();
+            state.download_tools.set_on_change(move |status| {
+                let _ = handle_for_tools.emit("download-tools-updated", &status);
+            });
+
+            let handle_for_dl = app_handle.clone();
+            state.downloader.set_on_update(move |batch| {
+                let _ = handle_for_dl.emit("download-updated", &batch);
+            });
 
             let handle_for_change = app_handle.clone();
             state.tunnel.set_on_change(move || {
@@ -746,7 +984,19 @@ pub fn run() {
             start_tunnel_cmd,
             stop_tunnel_cmd,
             install_cloudflared_cmd,
-            check_cloudflared_update_cmd
+            check_cloudflared_update_cmd,
+            get_download_tools_status_cmd,
+            install_download_tools_cmd,
+            check_download_tools_updates_cmd,
+            pick_download_folder_cmd,
+            pick_cookies_file_cmd,
+            reveal_download_folder_cmd,
+            list_downloads_cmd,
+            start_download_batch_cmd,
+            start_playlist_download_cmd,
+            cancel_download_batch_cmd,
+            retry_failed_downloads_cmd,
+            clear_finished_downloads_cmd
         ])
         .build(tauri::generate_context!())
         .expect("error while building YTM-Deck tauri application");
@@ -758,7 +1008,9 @@ pub fn run() {
                 tray::show_main_window(app_handle);
             }
             RunEvent::Exit => {
-                app_handle.state::<AppState>().tunnel.force_kill_sync();
+                let st = app_handle.state::<AppState>();
+                st.downloader.force_kill_all_sync();
+                st.tunnel.force_kill_sync();
                 web_server::shutdown_web_server_sync(app_handle);
             }
             _ => {}

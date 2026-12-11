@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import HeaderBar, { type ActiveTab } from '@/components/HeaderBar.vue';
 import GeneratorView from '@/components/GeneratorView.vue';
 import PlaylistsView from '@/components/PlaylistsView.vue';
+import DownloadsView from '@/components/DownloadsView.vue';
 import HistoryView from '@/components/HistoryView.vue';
 import SettingsModal from '@/components/SettingsModal.vue';
 import WebAuthGate from '@/components/WebAuthGate.vue';
@@ -10,6 +11,7 @@ import WebServerModal from '@/components/WebServerModal.vue';
 import { initPlatformRuntime, platformModeRef } from '@/services/platform.ts';
 import { webAuthenticated, webAuthRequired } from '@/services/webBackend.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
+import { useDownloadStore } from '@/stores/downloadStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useWebServerStore } from '@/stores/webServerStore.ts';
 import {
@@ -31,6 +33,7 @@ const themePref = ref<ThemePreference>(
 );
 
 const authStore = useAuthStore();
+const downloadStore = useDownloadStore();
 const playlistStore = usePlaylistStore();
 const webStore = useWebServerStore();
 
@@ -71,6 +74,7 @@ async function initAppData() {
   dataInitialized.value = true;
   await Promise.all([
     authStore.init(),
+    downloadStore.init(),
     playlistStore.initLocalData(),
     webStore.init(),
   ]);
@@ -119,9 +123,17 @@ onUnmounted(() => {
     />
 
     <main class="mx-auto w-full max-w-6xl flex-1 px-4 py-6">
-      <GeneratorView v-if="activeTab === 'generator'" />
+      <GeneratorView
+        v-if="activeTab === 'generator'"
+        @navigate-downloads="activeTab = 'downloads'"
+      />
       <PlaylistsView
         v-else-if="activeTab === 'playlists'"
+        @navigate-generator="activeTab = 'generator'"
+        @navigate-downloads="activeTab = 'downloads'"
+      />
+      <DownloadsView
+        v-else-if="activeTab === 'downloads'"
         @navigate-generator="activeTab = 'generator'"
       />
       <HistoryView

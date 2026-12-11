@@ -4,7 +4,9 @@ import {
   Check,
   Copy,
   CopyCheck,
+  Download,
   ExternalLink,
+  FolderOpen,
   Loader2,
   Music2,
   RefreshCw,
@@ -18,13 +20,19 @@ import Progress from '@/components/ui/Progress.vue';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
-import { openExternalUrl, type ResolvedTrackRow } from '@/services/platform.ts';
+import { useDownloadStore } from '@/stores/downloadStore.ts';
+import { isDesktopHostRef, openExternalUrl, revealDownloadFolder, type ResolvedTrackRow } from '@/services/platform.ts';
 import { estimatePublishQuota, formatDuration } from '@/utils/parserPreview.ts';
 import { useTransientFlag } from '@/utils/useTransientFlag.ts';
+
+const emit = defineEmits<{
+  (e: 'navigateDownloads'): void;
+}>();
 
 const gen = useGeneratorStore();
 const playlistStore = usePlaylistStore();
 const authStore = useAuthStore();
+const downloadStore = useDownloadStore();
 
 const filterTab = ref<'all' | 'matched' | 'skipped' | 'duplicates'>('all');
 const editingLine = ref<number | null>(null);
@@ -98,6 +106,27 @@ async function copySkippedList() {
   if (!text) return;
   await navigator.clipboard.writeText(text);
   triggerCopiedSkipped();
+}
+
+const activeDownloadBatch = computed(() => {
+  if (!gen.activeDownloadBatchId) return null;
+  return downloadStore.batches.find((b) => b.id === gen.activeDownloadBatchId) ?? null;
+});
+
+async function handleDownloadOpus() {
+  await gen.downloadResolvedNow();
+}
+
+async function handlePublishAndDownload() {
+  await gen.publishAndDownloadNow();
+}
+
+async function openDownloadedFolder(path: string) {
+  try {
+    await revealDownloadFolder(path);
+  } catch (e) {
+    gen.actionError = e instanceof Error ? e.message : String(e);
+  }
 }
 </script>
 
@@ -333,26 +362,50 @@ async function copySkippedList() {
         <div v-if="exceedsQuota" class="font-medium text-amber-700 dark:text-amber-300">
           Warning: Exceeds remaining daily quota ({{ playlistStore.quota.remainingUnits.toLocaleString() }} units). Remaining tracks will be saved in History for resume.
         </div>
-        <div v-if="!authStore.status.connected" class="font-medium text-rose-600 dark:text-rose-400">
-          Connect your Google account in Settings to publish to YouTube Music.
+        <div v-if="!authStore.status.connected" class="text-[var(--muted-foreground)]">
+          Google account disconnected — you can still <strong>Download OPUS</strong> locally with 0 quota.
         </div>
       </div>
 
-      <Button
-        size="lg"
-        :disabled="gen.publishing || gen.rowCounts.includedMatched === 0 || !authStore.status.connected"
-        @click="gen.publishNow"
-      >
-        <Loader2 v-if="gen.publishing" class="h-4 w-4 animate-spin" />
-        <Rocket v-else class="h-4 w-4" />
-        {{
-          gen.publishing
-            ? `Publishing (${gen.publishProgressCompleted}/${gen.publishProgressTotal})...`
-            : gen.mode === 'new'
-              ? 'Publish Playlist to YouTube Music'
-              : 'Append Tracks to Playlist'
-        }}
-      </Button>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button
+          variant="outline"
+          size="lg"
+          :disabled="gen.startingDownload || gen.rowCounts.includedMatched === 0"
+          @click="handleDownloadOpus"
+        >
+          <Loader2 v-if="gen.startingDownload" class="h-4 w-4 animate-spin" />
+          <Download v-else class="h-4 w-4" />
+          Download OPUS ({{ gen.rowCounts.includedMatched }})
+        </Button>
+
+        <Button
+          size="lg"
+          :disabled="gen.publishing || gen.rowCounts.includedMatched === 0 || !authStore.status.connected"
+          @click="gen.publishNow"
+        >
+          <Loader2 v-if="gen.publishing" class="h-4 w-4 animate-spin" />
+          <Rocket v-else class="h-4 w-4" />
+          {{
+            gen.publishing
+              ? `Publishing (${gen.publishProgressCompleted}/${gen.publishProgressTotal})...`
+              : gen.mode === 'new'
+                ? 'Publish to YouTube Music'
+                : 'Append to Playlist'
+          }}
+        </Button>
+
+        <Button
+          v-if="authStore.status.connected"
+          variant="secondary"
+          size="lg"
+          :disabled="gen.publishing || gen.startingDownload || gen.rowCounts.includedMatched === 0"
+          @click="handlePublishAndDownload"
+        >
+          <Download class="h-4 w-4" />
+          Publish &amp; Download
+        </Button>
+      </div>
     </div>
 
     <!-- Live Publish Progress / Completion Card -->
@@ -363,6 +416,45 @@ async function copySkippedList() {
         tone="success"
       />
       <p class="text-xs text-[var(--muted-foreground)]">{{ gen.publishStatusMessage }}</p>
+    </div>
+
+    <!-- Inline Active Download Banner -->
+    <div
+      v-if="activeDownloadBatch"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--muted)]/50 p-3.5"
+    >
+      <div class="min-w-0 flex-1 space-y-1.5">
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="font-semibold">OPUS Download: {{ activeDownloadBatch.playlistName }}</span>
+          <Badge tone="neutral">
+            {{ activeDownloadBatch.completedCount + activeDownloadBatch.skippedCount }} /
+            {{ activeDownloadBatch.totalTracks }} ready
+            <template v-if="activeDownloadBatch.failedCount > 0">
+              · {{ activeDownloadBatch.failedCount }} failed
+            </template>
+          </Badge>
+          <Badge v-if="activeDownloadBatch.m3u8Path" tone="success">.m3u8 saved</Badge>
+        </div>
+        <Progress
+          :value="activeDownloadBatch.completedCount + activeDownloadBatch.skippedCount + activeDownloadBatch.failedCount"
+          :max="Math.max(1, activeDownloadBatch.totalTracks)"
+        />
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <Button
+          v-if="isDesktopHostRef && activeDownloadBatch.status !== 'preparingTools'"
+          variant="outline"
+          size="sm"
+          @click="openDownloadedFolder(activeDownloadBatch.targetDir)"
+        >
+          <FolderOpen class="h-3.5 w-3.5" />
+          Open Folder
+        </Button>
+        <Button variant="secondary" size="sm" @click="emit('navigateDownloads')">
+          View in Downloads
+        </Button>
+      </div>
     </div>
 
     <div
@@ -383,10 +475,16 @@ async function copySkippedList() {
         </div>
       </div>
 
-      <Button variant="primary" size="sm" @click="openExternalUrl(gen.publishResult.playlistUrl)">
-        <ExternalLink class="h-3.5 w-3.5" />
-        Open in YouTube Music
-      </Button>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" :disabled="gen.startingDownload" @click="handleDownloadOpus">
+          <Download class="h-3.5 w-3.5" />
+          Download OPUS
+        </Button>
+        <Button variant="primary" size="sm" @click="openExternalUrl(gen.publishResult.playlistUrl)">
+          <ExternalLink class="h-3.5 w-3.5" />
+          Open in YouTube Music
+        </Button>
+      </div>
     </div>
   </section>
 </template>
