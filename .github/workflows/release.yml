@@ -76,5 +76,19 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "YTM-Deck ${{ github.ref_name }}"
-          releaseDraft: true
+          releaseBody: |
+            ## Downloads
+            - **Windows (x64):** `.msi` or `-setup.exe` installer (`x86_64-pc-windows-msvc`)
+            - **Windows (ARM64):** `-setup.exe` installer (`aarch64-pc-windows-msvc`)
+            - **macOS (Apple Silicon / arm64):** `.dmg` bundle (`aarch64-apple-darwin`)
+
+            ## macOS Gatekeeper Note
+            macOS builds use ad-hoc signing (`"-"`). If Gatekeeper says **"YTM-Deck is damaged and can't be opened"** or blocks the app on first launch after dragging it to `/Applications`, clear the quarantine flag in Terminal and reopen:
+
+            ```bash
+            xattr -cr /Applications/YTM-Deck.app
+            ```
+
+            Alternatively, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to the YTM-Deck warning.
+          releaseDraft: false
           args: ${{ matrix.args }}
