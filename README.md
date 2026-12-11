@@ -100,7 +100,7 @@ npm run tauri build
 
 ## CI & Releases
 
-The [CI & Release workflow](.github/workflows/release.yml) runs `npm ci`, `npm test`, `npm run build`, and `cargo test --workspace` across Ubuntu, macOS, and Windows on pushes and pull requests to `main`.
+The [CI & Release workflow](.github/workflows/release.yml) runs `npm ci`, `npm test`, `npm run build`, and `cargo test --workspace` across macOS and Windows on pushes and pull requests to `main`.
 
 Pushing a version tag matching `v*` triggers cross-platform builds (**Windows x64** on `windows-latest`, **Windows ARM64** on `windows-11-arm`, and **macOS Apple Silicon** on `macos-latest` `aarch64-apple-darwin`) and creates a draft GitHub Release once all tests pass. Keep the version aligned across these three files before tagging:
 - `package.json`
