@@ -117,6 +117,17 @@ function handleDesktopContextMenu(e: MouseEvent) {
   e.preventDefault();
 }
 
+function handleVisibilityChange() {
+  if (
+    typeof document !== 'undefined' &&
+    document.visibilityState === 'visible' &&
+    !isDesktopHostRef.value &&
+    !showAuthGate.value
+  ) {
+    void authStore.loadSettings();
+  }
+}
+
 onMounted(async () => {
   applyTheme(themePref.value);
   if (typeof window !== 'undefined') {
@@ -126,6 +137,9 @@ onMounted(async () => {
       mediaQuery.addEventListener('change', handleSystemThemeChange);
     }
   }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
   await initPlatformRuntime();
   await initAppData();
 });
@@ -133,6 +147,9 @@ onMounted(async () => {
 onUnmounted(() => {
   if (typeof window !== 'undefined') {
     window.removeEventListener('contextmenu', handleDesktopContextMenu);
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
   }
   mediaQuery?.removeEventListener('change', handleSystemThemeChange);
   mediaQuery = null;

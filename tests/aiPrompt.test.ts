@@ -27,6 +27,12 @@ test('buildAiPlaylistPrompt returns clean chat-ready prompt without YAML frontma
   assert.match(prompt, /official YouTube Music studio Art Tracks/);
   assert.match(prompt, /## Step 1: Intake and Plan/);
   assert.match(prompt, /## Step 2: Grill-Me Refinement Loop/);
+  assert.match(prompt, /native interactive radio-button \/ multiple-choice option widgets/);
+  assert.match(prompt, /do NOT output raw HTML, JavaScript, or Canvas\/artifact code/);
+  assert.match(prompt, /"Next step"/);
+  assert.match(prompt, /"Generate the songlist now with these choices"/);
+  assert.match(prompt, /"Generate the songlist now \(go with your current plan as-is\)"/);
+  assert.match(prompt, /"Ask one more quick refinement round"/);
   assert.match(prompt, /## Step 3: Generate the YTM-Deck Song List/);
   assert.match(prompt, /Artist - Title/);
   assert.match(prompt, /Generate the songlist now/);

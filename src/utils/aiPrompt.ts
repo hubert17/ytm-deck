@@ -108,11 +108,14 @@ Analyze my request and identify what is already specified versus what needs clar
 Before generating the list, share a concise summary of your curation plan (what you are aiming for, plus your assumptions on era peak, tempo, region/market flavor, and artist repeat cap).
 
 Then grill me with 2 to 4 short, high-impact questions or option sets to dial in the playlist:
-- Keep questions punchy with lettered or numbered quick-pick options so I can reply fast (for example, \`1A, 2B, 3C\`).
+- **Interactive radio buttons when supported:** If your chat interface supports native interactive radio-button / multiple-choice option widgets (for example, ChatGPT's interactive selector card), present the questions using those native radio buttons with your recommended default pre-selected for each question. Otherwise, fall back cleanly to numbered/lettered quick-pick text options so I can reply fast (for example, \`1A, 2B, 3C\`)—do NOT output raw HTML, JavaScript, or Canvas/artifact code to fake a widget.
 - Surface smart trade-offs you noticed (for example, strict single-year peak vs. adjacent-year spillover, US/UK FM vs. regional FM staples, pure solo artists vs. bands, soft ballads vs. power ballads).
-- In every option set or at the end of every grill-me turn, the final option MUST always be an immediate escape hatch: **"Generate the songlist now (go with your current plan)"**.
-- If there is still a major ambiguity after I answer, do one brief follow-up round (again ending with **"Generate the songlist now"**). Otherwise, move straight to Step 3.
-- If I explicitly ask to skip planning or pick the generate-now option, immediately proceed to Step 3.
+- **Escape hatch / Next step:** At the end of every grill-me turn, ALWAYS include a final **"Next step"** group (or final text option) with these choices:
+  - **"Generate the songlist now with these choices"** (pre-selected default in radio widgets)
+  - **"Generate the songlist now (go with your current plan as-is)"**
+  - **"Ask one more quick refinement round"**
+- If there is still a major ambiguity after I answer (or if I pick another refinement round), do at most one brief follow-up round (again ending with the same Next step / generate-now options). Otherwise, move straight to Step 3.
+- If I explicitly ask to skip planning or pick either generate-now option, immediately proceed to Step 3.
 
 ## Step 3: Generate the YTM-Deck Song List
 

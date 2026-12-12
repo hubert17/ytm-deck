@@ -35,6 +35,28 @@ pub(crate) fn hide_main_window(app: &AppHandle) {
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
+pub(crate) fn quit_app_cleanly(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if state.is_quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        state.downloader.force_kill_all_sync();
+        if tokio::time::timeout(std::time::Duration::from_secs(3), state.tunnel.stop())
+            .await
+            .is_err()
+        {
+            state.tunnel.force_kill_sync();
+        }
+        web_server::shutdown_web_server_graceful(&app, std::time::Duration::from_secs(1)).await;
+        app.exit(0);
+    });
+}
+
 fn tunnel_suffix(status: TunnelStatus) -> &'static str {
     match status {
         TunnelStatus::Connected => " · Tunnel Live",
@@ -196,19 +218,7 @@ pub(crate) fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
                 }
             }
             MENU_QUIT_ID => {
-                let app_clone = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = app_clone.state::<AppState>();
-                    if tokio::time::timeout(std::time::Duration::from_secs(3), state.tunnel.stop())
-                        .await
-                        .is_err()
-                    {
-                        state.tunnel.force_kill_sync();
-                    }
-                    web_server::shutdown_web_server_graceful(&app_clone, std::time::Duration::from_secs(1)).await;
-                    state.is_quitting.store(true, Ordering::SeqCst);
-                    app_clone.exit(0);
-                });
+                quit_app_cleanly(app.clone());
             }
             _ => {}
         })

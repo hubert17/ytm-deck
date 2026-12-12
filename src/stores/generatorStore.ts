@@ -25,7 +25,6 @@ export const useGeneratorStore = defineStore('generator', () => {
   const appendPlaylistTitle = ref<string>('');
   const appendPlaylistItemCount = ref<number>(0);
 
-  const customDownloadDir = ref('');
   const activeDownloadBatchId = ref<string | null>(null);
   const startingDownload = ref(false);
 
@@ -145,7 +144,6 @@ export const useGeneratorStore = defineStore('generator', () => {
     appendPlaylistId.value = null;
     appendPlaylistTitle.value = '';
     appendPlaylistItemCount.value = 0;
-    customDownloadDir.value = '';
     activeDownloadBatchId.value = null;
     rawLines.value = '';
     resolvedRows.value = [];
@@ -392,7 +390,7 @@ export const useGeneratorStore = defineStore('generator', () => {
     try {
       const batch = await downloadStore.startBatch({
         playlistName: effectivePlaylistTitle.value,
-        targetDirOverride: customDownloadDir.value.trim() || null,
+        targetDirOverride: null,
         appendMode: mode.value === 'append',
         tracks: rows.map((r) => ({
           videoId: r.selected!.videoId,
@@ -429,7 +427,6 @@ export const useGeneratorStore = defineStore('generator', () => {
     appendPlaylistId,
     appendPlaylistTitle,
     appendPlaylistItemCount,
-    customDownloadDir,
     activeDownloadBatchId,
     startingDownload,
     effectivePlaylistTitle,

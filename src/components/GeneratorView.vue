@@ -24,9 +24,19 @@ const playlistStore = usePlaylistStore();
 const authStore = useAuthStore();
 
 const { active: draftSavedFeedback, trigger: triggerDraftSaved } = useTransientFlag(1800);
+const { active: folderSavedFeedback, trigger: triggerFolderSaved } = useTransientFlag(1800);
 const { active: aiPromptCopied, trigger: triggerAiPromptCopied } = useTransientFlag(1800);
 const { confirmingKey, requestOrConfirm } = useConfirmAction(3000);
 const aiPromptModalOpen = ref(false);
+const libraryBaseDirInput = ref('');
+
+watch(
+  () => authStore.settingsView?.settings.downloadBaseDir,
+  (val) => {
+    libraryBaseDirInput.value = val ?? '';
+  },
+  { immediate: true }
+);
 
 const debouncedRawLines = ref(gen.rawLines);
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -89,12 +99,29 @@ const defaultDownloadPreview = computed(() => {
   return joinPreviewPath(base, gen.effectivePlaylistTitle);
 });
 
+async function persistLibraryBaseDir(nextRaw: string) {
+  const normalized = nextRaw.trim() || null;
+  const current = authStore.settingsView?.settings.downloadBaseDir?.trim() || null;
+  if (normalized === current) {
+    libraryBaseDirInput.value = current ?? '';
+    return;
+  }
+  try {
+    await authStore.patchSettings({ downloadBaseDir: normalized });
+    libraryBaseDirInput.value = normalized ?? '';
+    triggerFolderSaved();
+  } catch (e) {
+    gen.actionError = e instanceof Error ? e.message : String(e);
+  }
+}
+
 async function handleBrowseFolder() {
   const chosen = await pickDownloadFolder(
-    gen.customDownloadDir.trim() || defaultDownloadPreview.value
+    libraryBaseDirInput.value.trim() || authStore.settingsView?.resolvedDownloadBaseDir
   );
   if (chosen) {
-    gen.customDownloadDir = chosen;
+    libraryBaseDirInput.value = chosen;
+    await persistLibraryBaseDir(chosen);
   }
 }
 
@@ -248,43 +275,61 @@ async function handleCopyAiPrompt() {
         </div>
       </div>
 
-      <!-- OPUS Download Folder -->
+      <!-- Poordooytify Library Folder -->
       <div class="space-y-1.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <label class="text-xs font-medium text-[var(--muted-foreground)]">
             Poordooytify Library Folder (stores <code class="font-mono">.opus</code> audio + relative <code class="font-mono">.m3u8</code>)
           </label>
           <span
-            v-if="!isDesktopHostRef"
+            v-if="folderSavedFeedback"
+            class="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
+          >
+            <Check class="h-3 w-3" />
+            Saved
+          </span>
+          <span
+            v-else-if="!isDesktopHostRef"
             class="text-[11px] text-[var(--muted-foreground)]"
           >
-            Saved on desktop host inside base Music folder
+            Synced from desktop host settings
           </span>
         </div>
 
-        <div v-if="isDesktopHostRef" class="flex flex-wrap items-center gap-2">
-          <input
-            v-model="gen.customDownloadDir"
-            type="text"
-            :placeholder="defaultDownloadPreview"
-            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
-          />
-          <Button variant="outline" size="sm" @click="handleBrowseFolder">
-            <FolderOpen class="h-3.5 w-3.5" />
-            Browse
-          </Button>
-          <Button
-            v-if="gen.customDownloadDir.trim()"
-            variant="ghost"
-            size="sm"
-            @click="gen.customDownloadDir = ''"
-          >
-            Reset
-          </Button>
-        </div>
+        <template v-if="isDesktopHostRef">
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              v-model="libraryBaseDirInput"
+              type="text"
+              :placeholder="authStore.settingsView?.defaultDownloadBaseDir || 'Music/ytm-deck'"
+              class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              @blur="persistLibraryBaseDir(libraryBaseDirInput)"
+              @keydown.enter.prevent="persistLibraryBaseDir(libraryBaseDirInput)"
+            />
+            <Button variant="outline" size="sm" @click="handleBrowseFolder">
+              <FolderOpen class="h-3.5 w-3.5" />
+              Browse
+            </Button>
+            <Button
+              v-if="libraryBaseDirInput.trim()"
+              variant="ghost"
+              size="sm"
+              @click="
+                libraryBaseDirInput = '';
+                void persistLibraryBaseDir('');
+              "
+            >
+              Reset
+            </Button>
+          </div>
+          <div class="text-[11px] font-mono text-[var(--muted-foreground)] truncate" :title="defaultDownloadPreview">
+            Playlist output: {{ defaultDownloadPreview }}
+          </div>
+        </template>
         <div
           v-else
           class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/50 px-3.5 py-2 font-mono text-xs text-[var(--muted-foreground)] truncate"
+          :title="defaultDownloadPreview"
         >
           {{ defaultDownloadPreview }}
         </div>

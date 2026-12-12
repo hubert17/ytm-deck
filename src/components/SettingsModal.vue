@@ -40,8 +40,20 @@ const downloadBaseDir = ref('');
 const downloadConcurrency = ref(4);
 const downloadCookiesPath = ref('');
 const { active: savedToast, trigger: triggerSavedToast } = useTransientFlag(1800);
+const { active: folderSavedToast, trigger: triggerFolderSaved } = useTransientFlag(1800);
 const { activeKey: copiedUri, trigger: triggerCopiedUri } = useTransientKey(1500);
 const { confirmingKey, requestOrConfirm, cancel: cancelConfirm } = useConfirmAction(3000);
+
+watch(
+  () => authStore.settingsView,
+  (view) => {
+    if (!view) return;
+    downloadBaseDir.value = view.settings.downloadBaseDir ?? '';
+    downloadConcurrency.value = view.settings.downloadConcurrency ?? 4;
+    downloadCookiesPath.value = view.settings.downloadCookiesPath ?? '';
+  },
+  { immediate: true }
+);
 
 watch(
   () => props.open,
@@ -68,19 +80,52 @@ const toolRows = computed<ToolBinaryStatus[]>(() => {
   return [st.ytdlp, st.ffmpeg, st.deno];
 });
 
+async function persistDownloadBaseDir(nextRaw: string) {
+  const normalized = nextRaw.trim() || null;
+  const current = authStore.settingsView?.settings.downloadBaseDir?.trim() || null;
+  if (normalized === current) {
+    downloadBaseDir.value = current ?? '';
+    return;
+  }
+  await authStore.patchSettings({ downloadBaseDir: normalized });
+  downloadBaseDir.value = normalized ?? '';
+  triggerFolderSaved();
+}
+
 async function handleBrowseBaseFolder() {
   const chosen = await pickDownloadFolder(
     downloadBaseDir.value.trim() || authStore.settingsView?.resolvedDownloadBaseDir
   );
   if (chosen) {
     downloadBaseDir.value = chosen;
+    await persistDownloadBaseDir(chosen);
   }
+}
+
+async function handleConcurrencyChange() {
+  const nextVal = Math.min(8, Math.max(1, Number(downloadConcurrency.value) || 4));
+  downloadConcurrency.value = nextVal;
+  await authStore.patchSettings({ downloadConcurrency: nextVal });
+  triggerFolderSaved();
+}
+
+async function persistCookiesPath(nextRaw: string) {
+  const normalized = nextRaw.trim() || null;
+  const current = authStore.settingsView?.settings.downloadCookiesPath?.trim() || null;
+  if (normalized === current) {
+    downloadCookiesPath.value = current ?? '';
+    return;
+  }
+  await authStore.patchSettings({ downloadCookiesPath: normalized });
+  downloadCookiesPath.value = normalized ?? '';
+  triggerFolderSaved();
 }
 
 async function handleBrowseCookies() {
   const chosen = await pickCookiesFile();
   if (chosen) {
     downloadCookiesPath.value = chosen;
+    await persistCookiesPath(chosen);
   }
 }
 
@@ -320,9 +365,18 @@ async function handleSaveSettings() {
             <Wrench class="h-4 w-4 text-rose-500" />
             Poordooytify Library &amp; Sync Tools
           </div>
-          <Badge :tone="downloadStore.toolsStatus?.ready ? 'success' : 'warning'">
-            {{ downloadStore.toolsStatus?.ready ? 'Tools Ready' : 'Tools Missing' }}
-          </Badge>
+          <div class="flex items-center gap-2">
+            <span
+              v-if="folderSavedToast"
+              class="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
+            >
+              <Check class="h-3 w-3" />
+              Auto-saved
+            </span>
+            <Badge :tone="downloadStore.toolsStatus?.ready ? 'success' : 'warning'">
+              {{ downloadStore.toolsStatus?.ready ? 'Tools Ready' : 'Tools Missing' }}
+            </Badge>
+          </div>
         </div>
 
         <div class="grid gap-3 sm:grid-cols-3">
@@ -337,6 +391,8 @@ async function handleSaveSettings() {
                 type="text"
                 :placeholder="authStore.settingsView?.defaultDownloadBaseDir || 'Music/ytm-deck'"
                 class="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+                @blur="persistDownloadBaseDir(downloadBaseDir)"
+                @keydown.enter.prevent="persistDownloadBaseDir(downloadBaseDir)"
               />
               <Button variant="outline" size="sm" @click="handleBrowseBaseFolder">
                 <FolderOpen class="h-3.5 w-3.5" />
@@ -345,7 +401,10 @@ async function handleSaveSettings() {
                 v-if="downloadBaseDir.trim()"
                 variant="ghost"
                 size="sm"
-                @click="downloadBaseDir = ''"
+                @click="
+                  downloadBaseDir = '';
+                  void persistDownloadBaseDir('');
+                "
               >
                 Reset
               </Button>
@@ -363,6 +422,7 @@ async function handleSaveSettings() {
             <select
               v-model.number="downloadConcurrency"
               class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              @change="handleConcurrencyChange"
             >
               <option :value="1">1 (Sequential)</option>
               <option :value="2">2</option>
@@ -385,6 +445,8 @@ async function handleSaveSettings() {
               type="text"
               placeholder="Optional — only needed for age-restricted or Premium tracks"
               class="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              @blur="persistCookiesPath(downloadCookiesPath)"
+              @keydown.enter.prevent="persistCookiesPath(downloadCookiesPath)"
             />
             <Button variant="outline" size="sm" @click="handleBrowseCookies">
               Browse
@@ -393,7 +455,10 @@ async function handleSaveSettings() {
               v-if="downloadCookiesPath.trim()"
               variant="ghost"
               size="sm"
-              @click="downloadCookiesPath = ''"
+              @click="
+                downloadCookiesPath = '';
+                void persistCookiesPath('');
+              "
             >
               Clear
             </Button>

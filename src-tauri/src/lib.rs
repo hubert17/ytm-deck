@@ -26,6 +26,7 @@ mod tray;
 mod tunnel;
 mod tunnel_config;
 mod web_server;
+mod window_behavior;
 
 use download_tools::DownloadToolsManager;
 use downloader::DownloadManager;
@@ -879,6 +880,10 @@ async fn check_cloudflared_update_cmd(
     Ok(info)
 }
 
+fn should_hide_to_tray_on_close(web_host_running: bool) -> bool {
+    web_host_running
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let storage = AppStorage::default_location();
@@ -943,13 +948,18 @@ pub fn run() {
             tray::setup_tray(app)?;
 
             if let Some(win) = app.get_webview_window("main") {
+                window_behavior::install_titlebar_vertical_maximize(&win);
                 let win_app = app_handle.clone();
                 win.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         let st = win_app.state::<AppState>();
                         if !st.is_quitting.load(Ordering::SeqCst) {
                             api.prevent_close();
-                            tray::hide_main_window(&win_app);
+                            if should_hide_to_tray_on_close(st.web_host.is_running()) {
+                                tray::hide_main_window(&win_app);
+                            } else {
+                                tray::quit_app_cleanly(win_app.clone());
+                            }
                         }
                     }
                 });
@@ -1016,4 +1026,15 @@ pub fn run() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_hide_to_tray_on_close;
+
+    #[test]
+    fn close_hides_to_tray_only_when_web_host_is_running() {
+        assert!(should_hide_to_tray_on_close(true));
+        assert!(!should_hide_to_tray_on_close(false));
+    }
 }

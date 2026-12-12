@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   getTransport,
   isTauriRuntime,
+  type AppSettings,
   type GoogleAuthStatus,
   type PublicSettingsView,
   type UpdateSettingsInput,
@@ -61,6 +62,20 @@ export const useAuthStore = defineStore('auth', () => {
     } finally {
       loading.value = false;
     }
+  }
+
+  async function patchSettings(partial: Partial<AppSettings>) {
+    if (!settingsView.value) {
+      await loadSettings();
+    }
+    const current = settingsView.value?.settings;
+    if (!current) return;
+    await saveSettings({
+      settings: {
+        ...current,
+        ...partial,
+      },
+    });
   }
 
   async function connectGoogle() {
@@ -152,6 +167,7 @@ export const useAuthStore = defineStore('auth', () => {
     refreshStatus,
     loadSettings,
     saveSettings,
+    patchSettings,
     connectGoogle,
     cancelConnectPoll,
     disconnectGoogle,
