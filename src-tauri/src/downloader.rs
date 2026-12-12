@@ -10,19 +10,32 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, watch, Semaphore};
 use uuid::Uuid;
 use ytm_deck_core::m3u::{
-    ensure_dir_within_base, load_manifest, plan_track_filenames, resolve_confined_playlist_dir,
-    save_manifest_atomic, write_m3u8_atomic, M3uEntry, ManifestTrackEntry,
+    ensure_dir_within_base, format_playlist_name_with_owner, inspect_existing_library_playlist,
+    load_manifest, plan_track_filenames, prune_orphaned_opus_files, resolve_confined_playlist_dir,
+    sanitize_owner_username, sanitize_path_component, save_manifest_atomic, write_m3u8_atomic,
+    M3uEntry, ManifestTrackEntry,
 };
 use ytm_deck_core::models::{
     DownloadBatchSnapshot, DownloadBatchStatus, DownloadTrackInput, DownloadTrackState,
-    DownloadTrackStatus, StartDownloadRequest,
+    DownloadTrackStatus, ExistingLibraryPlaylistCheck, StartDownloadRequest,
 };
+use ytm_deck_core::navidrome::{trigger_quick_scan, NavidromeScanOutcome};
 use ytm_deck_core::storage::AppStorage;
 
 type DownloadUpdateCallback = Arc<dyn Fn(DownloadBatchSnapshot) + Send + Sync>;
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn find_active_batch_for_dir<'a>(
+    batches: &'a [DownloadBatchSnapshot],
+    target_dir: &Path,
+) -> Option<&'a DownloadBatchSnapshot> {
+    let target_lower = target_dir.to_string_lossy().to_ascii_lowercase();
+    batches.iter().find(|b| {
+        b.status.is_active() && b.target_dir.to_ascii_lowercase() == target_lower
+    })
 }
 
 pub struct DownloadManager {
@@ -112,12 +125,53 @@ impl DownloadManager {
         lock_unpoisoned(&self.batches).clone()
     }
 
+    pub fn check_existing_playlist(
+        &self,
+        playlist_name: &str,
+        owner_username: Option<&str>,
+    ) -> Result<ExistingLibraryPlaylistCheck, String> {
+        inspect_existing_library_playlist(&self.resolved_base_dir(), playlist_name, owner_username)
+    }
+
+    pub fn resolve_batch_archive_target(
+        &self,
+        batch_id: &str,
+    ) -> Result<(String, PathBuf), (u16, String)> {
+        let batch = lock_unpoisoned(&self.batches)
+            .iter()
+            .find(|b| b.id == batch_id)
+            .cloned()
+            .ok_or_else(|| (404, "Download batch not found".to_string()))?;
+
+        if batch.status.is_active() {
+            return Err((409, "Batch is still downloading".to_string()));
+        }
+        if batch.completed_count + batch.skipped_count == 0 {
+            return Err((
+                400,
+                "No completed tracks are available to download".to_string(),
+            ));
+        }
+
+        let target_dir = PathBuf::from(&batch.target_dir);
+        ensure_dir_within_base(&self.resolved_base_dir(), &target_dir).map_err(|e| (400, e))?;
+        if !target_dir.is_dir() {
+            return Err((
+                404,
+                "Playlist folder no longer exists on disk".to_string(),
+            ));
+        }
+
+        Ok((batch.playlist_name, target_dir))
+    }
+
     pub fn start_batch(
         &self,
         req: StartDownloadRequest,
         confined_to_base: bool,
     ) -> Result<DownloadBatchSnapshot, String> {
-        let playlist_name = {
+        let owner_username = sanitize_owner_username(req.owner_username.as_deref());
+        let base_playlist_name = {
             let trimmed = req.playlist_name.trim();
             if trimmed.is_empty() {
                 "YTM-Deck Downloads".to_string()
@@ -125,6 +179,8 @@ impl DownloadManager {
                 trimmed.to_string()
             }
         };
+        let playlist_name =
+            format_playlist_name_with_owner(&base_playlist_name, owner_username.as_deref());
 
         let mut unique_tracks: Vec<DownloadTrackInput> = Vec::with_capacity(req.tracks.len());
         let mut seen_ids = HashSet::new();
@@ -155,6 +211,11 @@ impl DownloadManager {
             resolve_confined_playlist_dir(&base_dir, &playlist_name)?
         };
 
+        if let Some(existing) = find_active_batch_for_dir(&lock_unpoisoned(&self.batches), &target_dir)
+        {
+            return Ok(existing.clone());
+        }
+
         let batch_id = Uuid::new_v4().to_string();
         let track_states: Vec<DownloadTrackState> = unique_tracks
             .iter()
@@ -179,6 +240,10 @@ impl DownloadManager {
             target_dir: target_dir.to_string_lossy().to_string(),
             m3u8_path: None,
             append_mode: req.append_mode,
+            replace_existing: req.replace_existing && !req.append_mode,
+            owner_username,
+            navidrome_scan_status: None,
+            navidrome_scan_error: None,
             status: DownloadBatchStatus::PreparingTools,
             created_at: Utc::now().to_rfc3339(),
             finished_at: None,
@@ -261,6 +326,10 @@ impl DownloadManager {
             ensure_dir_within_base(&self.resolved_base_dir(), &target_dir)?;
         }
 
+        if find_active_batch_for_dir(&lock_unpoisoned(&self.batches), &target_dir).is_some() {
+            return Err("A sync for this playlist is already running.".to_string());
+        }
+
         let retry_indices: Vec<usize> = existing
             .tracks
             .iter()
@@ -332,13 +401,37 @@ impl DownloadManager {
         Ok(reset_batch)
     }
 
-    pub fn clear_finished(&self) -> Vec<DownloadBatchSnapshot> {
+    pub fn clear_finished(&self, owner: Option<&str>) -> Vec<DownloadBatchSnapshot> {
+        let norm_owner = sanitize_owner_username(owner);
         let mut list = lock_unpoisoned(&self.batches);
-        list.retain(|b| b.status.is_active());
-        let remaining = list.clone();
-        drop(list);
-        let _ = self.storage.save_download_batches(&remaining);
-        remaining
+        if let Some(ref u) = norm_owner {
+            list.retain(|b| {
+                b.status.is_active()
+                    || !b
+                        .owner_username
+                        .as_deref()
+                        .is_some_and(|bo| bo.eq_ignore_ascii_case(u))
+            });
+            let visible: Vec<DownloadBatchSnapshot> = list
+                .iter()
+                .filter(|b| {
+                    b.owner_username
+                        .as_deref()
+                        .is_some_and(|bo| bo.eq_ignore_ascii_case(u))
+                })
+                .cloned()
+                .collect();
+            let to_save = list.clone();
+            drop(list);
+            let _ = self.storage.save_download_batches(&to_save);
+            visible
+        } else {
+            list.retain(|b| b.status.is_active());
+            let remaining = list.clone();
+            drop(list);
+            let _ = self.storage.save_download_batches(&remaining);
+            remaining
+        }
     }
 
     pub fn force_kill_all_sync(&self) {
@@ -620,6 +713,42 @@ async fn run_batch_task(
 
     let was_canceled = *cancel_rx.borrow();
     finalize_manifest_and_m3u8(&ctx, was_canceled);
+
+    if !was_canceled {
+        let should_scan = {
+            let list = lock_unpoisoned(&ctx.batches);
+            list.iter().find(|b| b.id == ctx.batch_id).is_some_and(|b| {
+                b.m3u8_path.is_some()
+                    && matches!(
+                        b.status,
+                        DownloadBatchStatus::Completed | DownloadBatchStatus::CompletedWithErrors
+                    )
+            })
+        };
+        if should_scan {
+            let settings = ctx.storage.load_settings();
+            let secrets = ctx.storage.load_secrets();
+            let url = settings.navidrome_url.as_deref().unwrap_or("");
+            let user = settings.navidrome_username.as_deref().unwrap_or("");
+            let outcome = trigger_quick_scan(url, user, &secrets.navidrome_password).await;
+            match outcome {
+                NavidromeScanOutcome::Triggered => {
+                    update_batch(&ctx, |b| {
+                        b.navidrome_scan_status = Some("triggered".to_string());
+                        b.navidrome_scan_error = None;
+                    });
+                }
+                NavidromeScanOutcome::Failed(err) => {
+                    update_batch(&ctx, |b| {
+                        b.navidrome_scan_status = Some("failed".to_string());
+                        b.navidrome_scan_error = Some(err);
+                    });
+                }
+                NavidromeScanOutcome::NotConfigured => {}
+            }
+        }
+    }
+
     persist_and_cleanup(&ctx).await;
 }
 
@@ -672,6 +801,12 @@ fn finalize_manifest_and_m3u8(ctx: &BatchRunContext, was_canceled: bool) {
                 });
             }
         }
+    }
+
+    if !was_canceled && snapshot.replace_existing && !snapshot.append_mode && !m3u_entries.is_empty()
+    {
+        let kept: HashSet<String> = m3u_entries.iter().map(|e| e.filename.clone()).collect();
+        prune_orphaned_opus_files(&ctx.target_dir, &kept, &mut manifest);
     }
 
     let _ = save_manifest_atomic(&ctx.target_dir, &manifest);
@@ -1181,5 +1316,188 @@ mod tests {
         assert!(lines[0].contains('\u{FFFD}'));
         assert!(parse_progress_line(&lines[1]).is_some());
         assert!(is_postprocessing_line(&lines[2]));
+    }
+
+    #[test]
+    fn find_active_batch_for_dir_deduplicates_active_but_allows_finished_batches() {
+        let make_batch = |id: &str, dir: &str, status: DownloadBatchStatus| DownloadBatchSnapshot {
+            id: id.to_string(),
+            playlist_name: "Mix (@hubert17)".to_string(),
+            target_dir: dir.to_string(),
+            m3u8_path: None,
+            append_mode: false,
+            replace_existing: false,
+            owner_username: Some("hubert17".to_string()),
+            navidrome_scan_status: None,
+            navidrome_scan_error: None,
+            status,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            finished_at: None,
+            total_tracks: 1,
+            completed_count: 0,
+            skipped_count: 0,
+            failed_count: 0,
+            tracks: vec![],
+            error: None,
+        };
+
+        let finished = vec![
+            make_batch("b1", "/music/Mix (@hubert17)", DownloadBatchStatus::Completed),
+            make_batch("b2", "/music/Mix (@hubert17)", DownloadBatchStatus::Canceled),
+        ];
+        assert!(find_active_batch_for_dir(&finished, Path::new("/music/Mix (@hubert17)")).is_none());
+
+        let active = vec![
+            make_batch("b1", "/music/Mix (@hubert17)", DownloadBatchStatus::Completed),
+            make_batch("b3", "/music/mix (@hubert17)", DownloadBatchStatus::Running),
+        ];
+        let hit = find_active_batch_for_dir(&active, Path::new("/music/Mix (@hubert17)")).unwrap();
+        assert_eq!(hit.id, "b3");
+    }
+
+    #[test]
+    fn build_playlist_zip_wraps_folder_and_excludes_dotfiles() {
+        let dir = std::env::temp_dir().join(format!("ytm-deck-zip-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("01 - Track.opus"), b"fake-opus-bytes").unwrap();
+        std::fs::write(dir.join("My Mix.m3u8"), b"#EXTM3U\n01 - Track.opus\n").unwrap();
+        std::fs::write(dir.join(".ytm-deck-manifest.json"), b"{}").unwrap();
+        std::fs::write(dir.join(".DS_Store"), b"junk").unwrap();
+        std::fs::write(dir.join("temp.part"), b"partial").unwrap();
+
+        let (zip_path, zip_filename, size_bytes) =
+            build_playlist_zip_to_temp_file("My Mix", &dir).unwrap();
+        assert_eq!(zip_filename, "My Mix.zip");
+        assert!(size_bytes > 0);
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 2);
+
+        let mut names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["My Mix/01 - Track.opus", "My Mix/My Mix.m3u8"]);
+
+        {
+            let mut entry = archive.by_name("My Mix/01 - Track.opus").unwrap();
+            assert_eq!(entry.compression(), zip::CompressionMethod::Stored);
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+            assert_eq!(buf, b"fake-opus-bytes");
+        }
+        {
+            let mut entry = archive.by_name("My Mix/My Mix.m3u8").unwrap();
+            assert_eq!(entry.compression(), zip::CompressionMethod::Stored);
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+            assert_eq!(buf, b"#EXTM3U\n01 - Track.opus\n");
+        }
+
+        let _ = std::fs::remove_file(&zip_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_playlist_zip_errors_when_no_eligible_files() {
+        let dir = std::env::temp_dir().join(format!("ytm-deck-zip-empty-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".ytm-deck-manifest.json"), b"{}").unwrap();
+
+        let err = build_playlist_zip_to_temp_file("Empty Mix", &dir).unwrap_err();
+        assert!(err.contains("No downloadable files"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Package all eligible files inside `target_dir` (tracks + `.m3u8`, excluding dotfiles and
+/// partial temp files) under a top-level `<playlist>/` directory inside a STORE-mode ZIP file.
+pub fn build_playlist_zip_to_temp_file(
+    playlist_name: &str,
+    target_dir: &Path,
+) -> Result<(PathBuf, String, u64), String> {
+    use std::io::Write;
+
+    let sanitized = sanitize_path_component(playlist_name, 100);
+    let folder_stem = if sanitized == "_" {
+        "Playlist".to_string()
+    } else {
+        sanitized
+    };
+
+    let entries_iter = std::fs::read_dir(target_dir)
+        .map_err(|e| format!("Failed to read playlist directory: {e}"))?;
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry_res in entries_iter {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let lower = file_name.to_ascii_lowercase();
+        if lower.ends_with(".part") || lower.ends_with(".ytdl") || lower.ends_with(".tmp") {
+            continue;
+        }
+        files.push((file_name, path));
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if files.is_empty() {
+        return Err("No downloadable files found in playlist folder".to_string());
+    }
+
+    let temp_path = std::env::temp_dir().join(format!("ytm-deck-archive-{}.zip", Uuid::new_v4()));
+
+    let write_res: Result<u64, String> = (|| {
+        let file = std::fs::File::create(&temp_path)
+            .map_err(|e| format!("Failed to create temporary ZIP file: {e}"))?;
+        let mut zip_writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+
+        for (file_name, file_path) in &files {
+            let entry_name = format!("{folder_stem}/{file_name}");
+            zip_writer
+                .start_file(&entry_name, options)
+                .map_err(|e| format!("Failed to add ZIP entry {entry_name}: {e}"))?;
+            let mut src = std::fs::File::open(file_path)
+                .map_err(|e| format!("Failed to read {file_name}: {e}"))?;
+            std::io::copy(&mut src, &mut zip_writer)
+                .map_err(|e| format!("Failed to write {file_name} into ZIP: {e}"))?;
+        }
+
+        let mut finished = zip_writer
+            .finish()
+            .map_err(|e| format!("Failed to finalize ZIP archive: {e}"))?;
+        finished
+            .flush()
+            .map_err(|e| format!("Failed to flush ZIP archive: {e}"))?;
+        drop(finished);
+
+        let size_bytes = std::fs::metadata(&temp_path)
+            .map_err(|e| format!("Failed to stat ZIP archive: {e}"))?
+            .len();
+        Ok(size_bytes)
+    })();
+
+    match write_res {
+        Ok(size_bytes) => Ok((temp_path, format!("{folder_stem}.zip"), size_bytes)),
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(err)
+        }
     }
 }

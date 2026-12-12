@@ -11,9 +11,9 @@ use uuid::Uuid;
 use ytm_deck_core::innertube::InnerTubeClient;
 use ytm_deck_core::models::{
     AppSettings, DownloadBatchSnapshot, DownloadToolsStatus, DownloadTrackInput, DraftPlaylist,
-    GoogleAuthStatus, JobEvent, PlaylistPrivacy, PublicSettingsView, PublishRequest, QuotaSnapshot,
-    ResolveRequest, ResolvedTrackRow, RunHistoryEntry, StartDownloadRequest,
-    YouTubePlaylistItemSummary, YouTubePlaylistSummary,
+    ExistingLibraryPlaylistCheck, GoogleAuthStatus, JobEvent, PlaylistPrivacy, PublicSettingsView,
+    PublishRequest, QuotaSnapshot, ResolveRequest, ResolvedTrackRow, RunHistoryEntry,
+    StartDownloadRequest, YouTubePlaylistItemSummary, YouTubePlaylistSummary,
 };
 use ytm_deck_core::storage::{default_music_download_dir_fallback, now_epoch_secs, AppStorage};
 use ytm_deck_core::youtube_api::{
@@ -64,7 +64,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn web_server_status(&self) -> WebServerStatus {
-        self.web_host.snapshot(self.tunnel.snapshot())
+        let mut st = self.web_host.snapshot(self.tunnel.snapshot());
+        let secrets = self.storage.load_secrets();
+        st.has_plugin_access_token = !secrets.plugin_access_token.trim().is_empty();
+        st
     }
 }
 
@@ -110,15 +113,47 @@ pub(crate) fn build_public_settings_view(
 
     let secrets = storage.load_secrets();
     let cache = storage.load_match_cache();
+    let has_navidrome_password = !secrets.navidrome_password.trim().is_empty();
+    let navidrome_configured = settings
+        .navidrome_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        && settings
+            .navidrome_username
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        && has_navidrome_password;
+    let has_plugin_access_token = !secrets.plugin_access_token.trim().is_empty();
+
+    if mask_host_paths {
+        settings.download_base_dir = None;
+        settings.download_cookies_path = None;
+        settings.navidrome_url = None;
+        settings.navidrome_username = None;
+    }
+
     PublicSettingsView {
         settings,
         has_google_client_id: !secrets.google_client_id.trim().is_empty(),
         google_client_id_masked: mask_client_id(&secrets.google_client_id),
         has_google_client_secret: !secrets.google_client_secret.trim().is_empty(),
         match_cache_count: cache.entries.len(),
-        resolved_download_base_dir,
-        default_download_base_dir: default_music_dir.to_string_lossy().to_string(),
+        resolved_download_base_dir: if mask_host_paths {
+            String::new()
+        } else {
+            resolved_download_base_dir
+        },
+        default_download_base_dir: if mask_host_paths {
+            String::new()
+        } else {
+            default_music_dir.to_string_lossy().to_string()
+        },
         has_cookies_file,
+        has_navidrome_password,
+        navidrome_configured,
+        has_plugin_access_token,
     }
 }
 
@@ -128,6 +163,8 @@ pub(crate) fn apply_settings_update(
     settings: Option<AppSettings>,
     google_client_id: Option<String>,
     google_client_secret: Option<String>,
+    navidrome_password: Option<String>,
+    clear_navidrome_password: bool,
     allow_host_paths: bool,
 ) -> PublicSettingsView {
     if let Some(mut s) = settings {
@@ -136,6 +173,8 @@ pub(crate) fn apply_settings_update(
             let existing = storage.load_settings();
             s.download_base_dir = existing.download_base_dir;
             s.download_cookies_path = existing.download_cookies_path;
+            s.navidrome_url = existing.navidrome_url;
+            s.navidrome_username = existing.navidrome_username;
         } else {
             s.download_base_dir = s
                 .download_base_dir
@@ -145,10 +184,23 @@ pub(crate) fn apply_settings_update(
                 .download_cookies_path
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
+            s.navidrome_url = s
+                .navidrome_url
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .filter(|v| !v.is_empty());
+            s.navidrome_username = s
+                .navidrome_username
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
         }
         let _ = storage.save_settings(&s);
     }
-    if google_client_id.is_some() || google_client_secret.is_some() {
+    let has_nav_pass_change = allow_host_paths
+        && (clear_navidrome_password
+            || navidrome_password
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty()));
+    if google_client_id.is_some() || google_client_secret.is_some() || has_nav_pass_change {
         let mut secrets = storage.load_secrets();
         if let Some(cid) = google_client_id {
             let trimmed = cid.trim().to_string();
@@ -160,6 +212,15 @@ pub(crate) fn apply_settings_update(
             let trimmed = csec.trim().to_string();
             if !trimmed.is_empty() {
                 secrets.google_client_secret = trimmed;
+            }
+        }
+        if allow_host_paths {
+            if clear_navidrome_password {
+                secrets.navidrome_password.clear();
+            } else if let Some(np) = navidrome_password {
+                if !np.trim().is_empty() {
+                    secrets.navidrome_password = np;
+                }
             }
         }
         let _ = storage.save_secrets(&secrets);
@@ -578,6 +639,7 @@ fn save_draft_cmd(
     append_playlist_id: Option<String>,
     append_playlist_title: Option<String>,
     raw_lines: String,
+    owner_username: Option<String>,
 ) -> Result<DraftPlaylist, String> {
     let draft = ytm_deck_core::build_new_draft(
         id,
@@ -587,6 +649,7 @@ fn save_draft_cmd(
         append_playlist_id,
         append_playlist_title,
         raw_lines,
+        owner_username,
     );
     state
         .storage
@@ -630,6 +693,8 @@ fn save_settings_cmd(
     settings: Option<AppSettings>,
     google_client_id: Option<String>,
     google_client_secret: Option<String>,
+    navidrome_password: Option<String>,
+    clear_navidrome_password: Option<bool>,
 ) -> PublicSettingsView {
     apply_settings_update(
         &state.storage,
@@ -637,8 +702,50 @@ fn save_settings_cmd(
         settings,
         google_client_id,
         google_client_secret,
+        navidrome_password,
+        clear_navidrome_password.unwrap_or(false),
         true,
     )
+}
+
+#[tauri::command]
+async fn trigger_navidrome_scan_cmd(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let settings = state.storage.load_settings();
+    let secrets = state.storage.load_secrets();
+    let url = settings.navidrome_url.as_deref().unwrap_or("");
+    let user = settings.navidrome_username.as_deref().unwrap_or("");
+    match ytm_deck_core::navidrome::trigger_quick_scan(url, user, &secrets.navidrome_password).await
+    {
+        ytm_deck_core::navidrome::NavidromeScanOutcome::Triggered => {
+            Ok("Navidrome quick scan started.".to_string())
+        }
+        ytm_deck_core::navidrome::NavidromeScanOutcome::NotConfigured => {
+            Err("Enter Navidrome URL, admin username, and password first.".to_string())
+        }
+        ytm_deck_core::navidrome::NavidromeScanOutcome::Failed(err) => Err(err),
+    }
+}
+
+#[tauri::command]
+fn get_plugin_access_token_cmd(state: tauri::State<'_, AppState>) -> String {
+    state.storage.load_secrets().plugin_access_token
+}
+
+#[tauri::command]
+fn set_plugin_access_token_cmd(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    token: Option<String>,
+) -> Result<WebServerStatus, String> {
+    let mut secrets = state.storage.load_secrets();
+    secrets.plugin_access_token = token.unwrap_or_default().trim().to_string();
+    state
+        .storage
+        .save_secrets(&secrets)
+        .map_err(|e| e.to_string())?;
+    let status = state.web_server_status();
+    let _ = app.emit("web-server-status-changed", &status);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -725,6 +832,17 @@ fn list_downloads_cmd(state: tauri::State<'_, AppState>) -> Vec<DownloadBatchSna
 }
 
 #[tauri::command]
+fn check_existing_library_playlist_cmd(
+    state: tauri::State<'_, AppState>,
+    playlist_name: String,
+    owner_username: Option<String>,
+) -> Result<ExistingLibraryPlaylistCheck, String> {
+    state
+        .downloader
+        .check_existing_playlist(&playlist_name, owner_username.as_deref())
+}
+
+#[tauri::command]
 fn start_download_batch_cmd(
     state: tauri::State<'_, AppState>,
     request: StartDownloadRequest,
@@ -745,6 +863,8 @@ async fn start_playlist_download_cmd(
         playlist_name: playlist_title,
         target_dir_override,
         append_mode: false,
+        replace_existing: false,
+        owner_username: None,
         tracks,
     };
     state.downloader.start_batch(req, false)
@@ -768,7 +888,7 @@ fn retry_failed_downloads_cmd(
 
 #[tauri::command]
 fn clear_finished_downloads_cmd(state: tauri::State<'_, AppState>) -> Vec<DownloadBatchSnapshot> {
-    state.downloader.clear_finished()
+    state.downloader.clear_finished(None)
 }
 
 #[tauri::command]
@@ -985,6 +1105,9 @@ pub fn run() {
             get_quota_snapshot_cmd,
             get_settings_cmd,
             save_settings_cmd,
+            trigger_navidrome_scan_cmd,
+            get_plugin_access_token_cmd,
+            set_plugin_access_token_cmd,
             clear_match_cache_cmd,
             get_web_server_status,
             start_web_server_cmd,
@@ -1002,6 +1125,7 @@ pub fn run() {
             pick_cookies_file_cmd,
             reveal_download_folder_cmd,
             list_downloads_cmd,
+            check_existing_library_playlist_cmd,
             start_download_batch_cmd,
             start_playlist_download_cmd,
             cancel_download_batch_cmd,

@@ -1,4 +1,4 @@
-use crate::models::DownloadTrackInput;
+use crate::models::{DownloadTrackInput, ExistingLibraryPlaylistCheck};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -76,6 +76,167 @@ pub fn sanitize_path_component(raw: &str, max_bytes: usize) -> String {
     } else {
         result
     }
+}
+
+/// Sanitize an optional owner username for safe path and display suffixing.
+pub fn sanitize_owner_username(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized = sanitize_path_component(trimmed, 48);
+    if sanitized == "_" {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
+/// Format playlist name as `"Name (@username)"` idempotently when an owner is provided.
+pub fn format_playlist_name_with_owner(name: &str, owner: Option<&str>) -> String {
+    let trimmed = name.trim();
+    let Some(user) = sanitize_owner_username(owner) else {
+        return trimmed.to_string();
+    };
+    let base = if trimmed.is_empty() {
+        "Playlist"
+    } else {
+        trimmed
+    };
+    let expected_suffix = format!("(@{user})").to_ascii_lowercase();
+    if base.to_ascii_lowercase().ends_with(&expected_suffix) {
+        base.to_string()
+    } else {
+        format!("{base} (@{user})")
+    }
+}
+
+fn strip_owner_suffix_from_name(name: &str, owner: Option<&str>) -> String {
+    let trimmed = name.trim();
+    let Some(user) = sanitize_owner_username(owner) else {
+        return trimmed.to_string();
+    };
+    let suffix = format!(" (@{user})");
+    if trimmed.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+        trimmed[..trimmed.len() - suffix.len()].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn count_opus_files_in_dir(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.path().is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(".opus")
+        })
+        .count()
+}
+
+/// Inspect whether a playlist already exists for `(playlist_name, owner_username)` under `base_dir`,
+/// returning its track count and the next free `"Name (N)"` suggestion.
+pub fn inspect_existing_library_playlist(
+    base_dir: &Path,
+    playlist_name: &str,
+    owner_username: Option<&str>,
+) -> Result<ExistingLibraryPlaylistCheck, String> {
+    let owner = sanitize_owner_username(owner_username);
+    let stripped = strip_owner_suffix_from_name(playlist_name, owner.as_deref());
+    let clean_base = if stripped.is_empty() {
+        "Playlist".to_string()
+    } else {
+        stripped
+    };
+
+    let effective_name = format_playlist_name_with_owner(&clean_base, owner.as_deref());
+    let target_dir = resolve_confined_playlist_dir(base_dir, &effective_name)?;
+
+    let (exists, existing_track_count) = if target_dir.is_dir() {
+        let m3u_path = target_dir.join(m3u8_filename_for_playlist(&effective_name));
+        if m3u_path.is_file() {
+            let count = fs::read_to_string(&m3u_path)
+                .map(|raw| parse_existing_m3u8(&raw).len())
+                .unwrap_or(0);
+            (true, count)
+        } else {
+            let opus_count = count_opus_files_in_dir(&target_dir);
+            (opus_count > 0, opus_count)
+        }
+    } else {
+        (false, 0)
+    };
+
+    let suggested_new_name = if !exists {
+        clean_base.clone()
+    } else {
+        let mut chosen = format!("{clean_base} (2)");
+        for n in 2u32..=999 {
+            let candidate_base = format!("{clean_base} ({n})");
+            let candidate_effective =
+                format_playlist_name_with_owner(&candidate_base, owner.as_deref());
+            if let Ok(candidate_dir) = resolve_confined_playlist_dir(base_dir, &candidate_effective)
+            {
+                let candidate_m3u =
+                    candidate_dir.join(m3u8_filename_for_playlist(&candidate_effective));
+                let candidate_exists = candidate_dir.is_dir()
+                    && (candidate_m3u.is_file() || count_opus_files_in_dir(&candidate_dir) > 0);
+                if !candidate_exists {
+                    chosen = candidate_base;
+                    break;
+                }
+            }
+        }
+        chosen
+    };
+
+    Ok(ExistingLibraryPlaylistCheck {
+        exists,
+        playlist_name: effective_name,
+        existing_track_count,
+        suggested_new_name,
+    })
+}
+
+/// Remove orphaned `.opus` files in `dir` that are not in `kept_filenames`, and prune `manifest.tracks`.
+pub fn prune_orphaned_opus_files(
+    dir: &Path,
+    kept_filenames: &HashSet<String>,
+    manifest: &mut FolderManifest,
+) -> usize {
+    let kept_lower: HashSet<String> = kept_filenames
+        .iter()
+        .map(|f| f.to_ascii_lowercase())
+        .collect();
+
+    let mut removed = 0;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let lower_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if lower_name.ends_with(".opus") && !kept_lower.contains(&lower_name) {
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+
+    manifest
+        .tracks
+        .retain(|_, entry| kept_lower.contains(&entry.filename.to_ascii_lowercase()));
+
+    removed
 }
 
 /// Resolve a playlist subfolder strictly inside `base_dir`.
@@ -585,6 +746,132 @@ mod tests {
         assert_eq!(parsed[0].filename, f1);
         assert_eq!(parsed[1].filename, f2);
         assert_eq!(parsed[2].filename, f3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_and_format_owner_playlist_names_are_idempotent() {
+        assert_eq!(sanitize_owner_username(None), None);
+        assert_eq!(sanitize_owner_username(Some("   ")), None);
+        assert_eq!(sanitize_owner_username(Some("@@hubert17")), Some("hubert17".to_string()));
+        assert_eq!(sanitize_owner_username(Some("a/b")), Some("a_b".to_string()));
+
+        assert_eq!(
+            format_playlist_name_with_owner("Late Night Mix", Some("hubert17")),
+            "Late Night Mix (@hubert17)"
+        );
+        assert_eq!(
+            format_playlist_name_with_owner("Late Night Mix (@HUBERT17)", Some("hubert17")),
+            "Late Night Mix (@HUBERT17)"
+        );
+        assert_eq!(
+            format_playlist_name_with_owner("Late Night Mix", Some("  @hubert17 ")),
+            "Late Night Mix (@hubert17)"
+        );
+        assert_eq!(
+            format_playlist_name_with_owner("Late Night Mix", None),
+            "Late Night Mix"
+        );
+        assert_eq!(
+            format_playlist_name_with_owner("  Late Night Mix  ", Some("   ")),
+            "Late Night Mix"
+        );
+    }
+
+    #[test]
+    fn inspect_existing_library_playlist_detects_collisions_counts_tracks_and_increments_suffix() {
+        let base = temp_test_dir("inspect_existing");
+
+        let miss = inspect_existing_library_playlist(&base, "Late Night Mix", Some("hubert17"))
+            .unwrap();
+        assert!(!miss.exists);
+        assert_eq!(miss.playlist_name, "Late Night Mix (@hubert17)");
+        assert_eq!(miss.existing_track_count, 0);
+        assert_eq!(miss.suggested_new_name, "Late Night Mix");
+
+        let dir1 = resolve_confined_playlist_dir(&base, "Late Night Mix (@hubert17)").unwrap();
+        fs::create_dir_all(&dir1).unwrap();
+        fs::write(dir1.join("Artist - One.opus"), b"a").unwrap();
+        fs::write(dir1.join("Artist - Two.opus"), b"b").unwrap();
+        let entries1 = vec![
+            M3uEntry {
+                filename: "Artist - One.opus".to_string(),
+                title: "One".to_string(),
+                artist: "Artist".to_string(),
+                duration_sec: Some(180),
+            },
+            M3uEntry {
+                filename: "Artist - Two.opus".to_string(),
+                title: "Two".to_string(),
+                artist: "Artist".to_string(),
+                duration_sec: Some(200),
+            },
+        ];
+        write_m3u8_atomic(&dir1, "Late Night Mix (@hubert17)", &entries1, false).unwrap();
+
+        let hit1 = inspect_existing_library_playlist(&base, "Late Night Mix", Some("hubert17"))
+            .unwrap();
+        assert!(hit1.exists);
+        assert_eq!(hit1.existing_track_count, 2);
+        assert_eq!(hit1.suggested_new_name, "Late Night Mix (2)");
+
+        // Different user remains isolated
+        let other_user =
+            inspect_existing_library_playlist(&base, "Late Night Mix", Some("alice")).unwrap();
+        assert!(!other_user.exists);
+
+        // If (2) also exists, suggest (3)
+        let dir2 = resolve_confined_playlist_dir(&base, "Late Night Mix (2) (@hubert17)").unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+        fs::write(dir2.join("Artist - Three.opus"), b"c").unwrap();
+        let hit2 = inspect_existing_library_playlist(&base, "Late Night Mix", Some("hubert17"))
+            .unwrap();
+        assert!(hit2.exists);
+        assert_eq!(hit2.suggested_new_name, "Late Night Mix (3)");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_orphaned_opus_files_deletes_removed_tracks_and_keeps_overlapping_and_non_opus() {
+        let dir = temp_test_dir("prune_opus");
+        fs::write(dir.join("Keep - Track.opus"), b"keep").unwrap();
+        fs::write(dir.join("Old - Removed.opus"), b"old").unwrap();
+        fs::write(dir.join("Playlist.m3u8"), b"#EXTM3U\n").unwrap();
+
+        let mut manifest = FolderManifest::default();
+        manifest.tracks.insert(
+            "v1".to_string(),
+            ManifestTrackEntry {
+                filename: "Keep - Track.opus".to_string(),
+                title: "Track".to_string(),
+                artist: "Keep".to_string(),
+                album: None,
+                duration_sec: Some(180),
+            },
+        );
+        manifest.tracks.insert(
+            "v2".to_string(),
+            ManifestTrackEntry {
+                filename: "Old - Removed.opus".to_string(),
+                title: "Removed".to_string(),
+                artist: "Old".to_string(),
+                album: None,
+                duration_sec: Some(200),
+            },
+        );
+
+        let mut kept = HashSet::new();
+        kept.insert("keep - track.opus".to_string());
+
+        let removed = prune_orphaned_opus_files(&dir, &kept, &mut manifest);
+        assert_eq!(removed, 1);
+        assert!(dir.join("Keep - Track.opus").is_file());
+        assert!(!dir.join("Old - Removed.opus").exists());
+        assert!(dir.join("Playlist.m3u8").is_file());
+        assert!(manifest.tracks.contains_key("v1"));
+        assert!(!manifest.tracks.contains_key("v2"));
 
         let _ = fs::remove_dir_all(&dir);
     }

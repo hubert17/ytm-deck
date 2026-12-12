@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import {
   Check,
+  CheckCircle2,
   Copy,
   CopyCheck,
   Download,
@@ -9,9 +10,9 @@ import {
   FolderOpen,
   Loader2,
   Music2,
-  RefreshCw,
   Rocket,
   ShieldCheck,
+  Trash2,
   XCircle,
 } from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
@@ -21,7 +22,8 @@ import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
 import { useDownloadStore } from '@/stores/downloadStore.ts';
-import { isDesktopHostRef, openExternalUrl, revealDownloadFolder, type ResolvedTrackRow } from '@/services/platform.ts';
+import { isDesktopHostRef, openExternalUrl, revealDownloadFolder } from '@/services/platform.ts';
+import { isPoordooytifyPlugin, pluginUsername, stripOwnerSuffix } from '@/utils/clientContext.ts';
 import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { estimatePublishQuota, formatDuration } from '@/utils/parserPreview.ts';
 import { useTransientFlag } from '@/utils/useTransientFlag.ts';
@@ -35,22 +37,33 @@ const playlistStore = usePlaylistStore();
 const authStore = useAuthStore();
 const downloadStore = useDownloadStore();
 
-const filterTab = ref<'all' | 'matched' | 'skipped' | 'duplicates'>('all');
-const editingLine = ref<number | null>(null);
-const editText = ref('');
-const editInputRef = ref<HTMLInputElement | null>(null);
-const retryingLine = ref<number | null>(null);
+type FilterTabKey = 'all' | 'matched' | 'skipped' | 'duplicates';
+
+const filterTab = ref<FilterTabKey>('all');
 const { active: copiedSkipped, trigger: triggerCopiedSkipped } = useTransientFlag(1800);
 
-const filterTabs = computed(
-  () =>
-    [
-      { key: 'all', label: `All (${gen.rowCounts.total})` },
-      { key: 'matched', label: `Matched (${gen.rowCounts.matched})` },
-      { key: 'skipped', label: `Skipped (${gen.rowCounts.skipped})` },
-      { key: 'duplicates', label: `Duplicates (${gen.rowCounts.duplicate})` },
-    ] as const
-);
+const filterTabs = computed(() => {
+  const tabs: Array<{ key: FilterTabKey; label: string }> = [];
+  if (gen.rowCounts.total > 0) {
+    tabs.push({ key: 'all', label: `All (${gen.rowCounts.total})` });
+  }
+  if (gen.rowCounts.matched > 0) {
+    tabs.push({ key: 'matched', label: `Matched (${gen.rowCounts.matched})` });
+  }
+  if (gen.rowCounts.skipped > 0) {
+    tabs.push({ key: 'skipped', label: `Skipped (${gen.rowCounts.skipped})` });
+  }
+  if (gen.rowCounts.duplicate > 0) {
+    tabs.push({ key: 'duplicates', label: `Duplicates (${gen.rowCounts.duplicate})` });
+  }
+  return tabs;
+});
+
+watch(filterTabs, (tabs) => {
+  if (!tabs.some((t) => t.key === filterTab.value)) {
+    filterTab.value = 'all';
+  }
+});
 
 const allMatchedSelected = computed(
   () => gen.rowCounts.matched > 0 && gen.rowCounts.includedMatched === gen.rowCounts.matched
@@ -82,23 +95,27 @@ const exceedsQuota = computed(
   () => estimatedPublishUnits.value > playlistStore.quota.remainingUnits
 );
 
-async function startEditRow(row: ResolvedTrackRow) {
-  editingLine.value = row.lineNumber;
-  editText.value = row.raw;
-  await nextTick();
-  editInputRef.value?.focus();
-}
-
-async function submitRetry(row: ResolvedTrackRow) {
-  if (!editText.value.trim()) return;
-  retryingLine.value = row.lineNumber;
-  try {
-    await gen.retrySingleLine(row.lineNumber, editText.value.trim());
-    editingLine.value = null;
-  } catch (e) {
-    gen.actionError = e instanceof Error ? e.message : String(e);
-  } finally {
-    retryingLine.value = null;
+function filterChipClass(
+  key: 'all' | 'matched' | 'skipped' | 'duplicates',
+  active: boolean
+): string {
+  switch (key) {
+    case 'matched':
+      return active
+        ? 'border-emerald-600 bg-emerald-600 text-white'
+        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300';
+    case 'skipped':
+      return active
+        ? 'border-red-600 bg-red-600 text-white'
+        : 'border-red-500/35 bg-red-500/10 text-red-600 hover:bg-red-500/20 dark:text-red-400';
+    case 'duplicates':
+      return active
+        ? 'border-amber-500 bg-amber-500 text-white'
+        : 'border-amber-500/35 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300';
+    default:
+      return active
+        ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]'
+        : 'border-[var(--border)] bg-[var(--muted)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
   }
 }
 
@@ -118,8 +135,34 @@ const activeDownloadBatch = computed(() => {
   return downloadStore.batches.find((b) => b.id === gen.activeDownloadBatchId) ?? null;
 });
 
+const isDownloadBatchActive = computed(() =>
+  Boolean(
+    activeDownloadBatch.value &&
+      (activeDownloadBatch.value.status === 'preparingTools' ||
+        activeDownloadBatch.value.status === 'running')
+  )
+);
+
+const downloadDoneCount = computed(() => {
+  const b = activeDownloadBatch.value;
+  if (!b) return 0;
+  return b.completedCount + b.skippedCount + b.failedCount;
+});
+
+const isSelectionAlreadyPublished = computed(() =>
+  Boolean(
+    activeDownloadBatch.value &&
+      gen.lastPublishedDownloadSignature === gen.currentDownloadSignature &&
+      (activeDownloadBatch.value.status === 'completed' ||
+        activeDownloadBatch.value.status === 'completedWithErrors')
+  )
+);
+
 async function handleDownloadOpus() {
-  await gen.downloadResolvedNow();
+  const batch = await gen.requestDownloadResolved();
+  if (batch) {
+    emit('navigateDownloads');
+  }
 }
 
 async function handlePublishAndDownload() {
@@ -143,20 +186,27 @@ async function openDownloadedFolder(path: string) {
     <!-- Header & Progress -->
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-base font-semibold">Resolve & Review Workbench</h2>
+        <h2 class="text-base font-semibold">
+          {{ isPoordooytifyPlugin ? 'Track Review' : 'Resolve & Review Workbench' }}
+        </h2>
         <p class="text-xs text-[var(--muted-foreground)]">
-          {{ gen.resolveStatusMessage || 'Inspect strict ATV matches before publishing.' }}
+          {{
+            gen.resolving
+              ? gen.resolveStatusMessage
+              : gen.resolvedRows.length > 0
+                ? `Matched ${gen.rowCounts.includedMatched} of ${gen.rowCounts.total} tracks.`
+                : isPoordooytifyPlugin
+                  ? 'Inspect matched studio tracks before publishing.'
+                  : 'Inspect strict ATV matches before publishing.'
+          }}
         </p>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
-        <Badge tone="success">Matched: {{ gen.rowCounts.includedMatched }}</Badge>
-        <Badge tone="danger">Skipped: {{ gen.rowCounts.skipped }}</Badge>
-        <Badge v-if="gen.rowCounts.duplicate > 0" tone="warning">
-          Already in Playlist: {{ gen.rowCounts.duplicate }}
-        </Badge>
+      <div
+        v-if="!isPoordooytifyPlugin && gen.rowCounts.skipped > 0"
+        class="flex flex-wrap items-center gap-2"
+      >
         <Button
-          v-if="gen.rowCounts.skipped > 0"
           variant="outline"
           size="sm"
           @click="copySkippedList"
@@ -175,32 +225,30 @@ async function openDownloadedFolder(path: string) {
     />
 
     <!-- Filter Chips & Bulk Selection -->
-    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
-      <div class="flex w-full sm:w-auto items-center gap-1.5 overflow-x-auto pb-0.5">
+    <div class="border-b border-[var(--border)] pb-3">
+      <div class="flex w-full flex-wrap items-center gap-1.5">
         <button
           v-for="tab in filterTabs"
           :key="tab.key"
           type="button"
           :class="[
-            'whitespace-nowrap shrink-0 rounded-lg px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 cursor-pointer',
-            filterTab === tab.key
-              ? 'bg-[var(--primary)] text-white'
-              : 'bg-[var(--muted)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+            'whitespace-nowrap shrink-0 rounded-full border px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] cursor-pointer',
+            filterChipClass(tab.key, filterTab === tab.key),
           ]"
           @click="filterTab = tab.key"
         >
           {{ tab.label }}
         </button>
-      </div>
 
-      <Button
-        v-if="gen.rowCounts.matched > 0"
-        variant="ghost"
-        size="sm"
-        @click="gen.setAllMatchedIncluded(!allMatchedSelected)"
-      >
-        {{ allMatchedSelected ? 'Deselect All' : 'Select All' }}
-      </Button>
+        <button
+          v-if="gen.rowCounts.matched > 0"
+          type="button"
+          class="whitespace-nowrap shrink-0 rounded-full border border-[var(--border)] bg-[var(--background)] px-3 py-1 text-xs font-medium text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] cursor-pointer"
+          @click="gen.setAllMatchedIncluded(!allMatchedSelected)"
+        >
+          {{ allMatchedSelected ? 'Deselect All' : 'Select All' }}
+        </button>
+      </div>
     </div>
 
     <!-- Track Rows -->
@@ -226,7 +274,7 @@ async function openDownloadedFolder(path: string) {
             type="checkbox"
             :checked="row.included"
             :aria-label="`Include ${row.selected?.title || row.raw}`"
-            class="mt-1.5 h-4 w-4 accent-rose-600 cursor-pointer"
+            class="mt-1.5 h-4 w-4 accent-[var(--primary)] cursor-pointer"
             @change="gen.toggleRowIncluded(row.lineNumber)"
           />
           <CopyCheck
@@ -236,8 +284,8 @@ async function openDownloadedFolder(path: string) {
           <XCircle v-else class="mt-1 h-4 w-4 shrink-0 text-red-500" />
 
           <img
-            v-if="row.selected?.thumbnailUrl"
-            :src="row.selected.thumbnailUrl"
+            v-if="row.selected?.thumbnailUrl || row.topRejected?.thumbnailUrl"
+            :src="row.selected?.thumbnailUrl || row.topRejected?.thumbnailUrl || undefined"
             alt="Album art"
             loading="lazy"
             decoding="async"
@@ -255,6 +303,10 @@ async function openDownloadedFolder(path: string) {
               #{{ row.lineNumber }} · Input: <span class="font-mono">{{ row.raw }}</span>
             </div>
 
+            <div v-if="row.status === 'skipped'" class="text-xs font-medium text-red-600 dark:text-red-400">
+              {{ row.skipMessage || 'Skipped' }}
+            </div>
+
             <template v-if="row.selected">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-medium text-sm truncate">{{ row.selected.title }}</span>
@@ -268,15 +320,19 @@ async function openDownloadedFolder(path: string) {
                   {{ formatDuration(row.selected.durationSec) }}
                 </span>
               </div>
-              <div class="flex flex-wrap items-center gap-1.5">
+              <div v-if="row.status !== 'skipped'" class="flex flex-wrap items-center gap-1.5">
                 <Badge v-if="row.status === 'duplicateInPlaylist'" tone="warning">
                   Already in Playlist
                 </Badge>
-                <Badge v-else tone="accent">ATV Studio</Badge>
-                <Badge v-if="row.selected.isTopicChannel" tone="neutral">Topic Channel</Badge>
+                <Badge v-else tone="accent">
+                  {{ isPoordooytifyPlugin ? 'Studio Master' : 'ATV Studio' }}
+                </Badge>
+                <Badge v-if="!isPoordooytifyPlugin && row.selected.isTopicChannel" tone="neutral">
+                  Topic Channel
+                </Badge>
                 <Badge v-if="row.selected.autoGeneratedVerified === true" tone="success">
                   <ShieldCheck class="h-3 w-3" />
-                  Verified Auto-Generated
+                  {{ isPoordooytifyPlugin ? 'Verified' : 'Verified Auto-Generated' }}
                 </Badge>
                 <Badge v-if="row.fromCache" tone="neutral">Cached</Badge>
                 <span class="text-[11px] text-[var(--muted-foreground)]">
@@ -285,47 +341,24 @@ async function openDownloadedFolder(path: string) {
               </div>
             </template>
 
-            <template v-else>
-              <div class="text-xs font-medium text-red-600 dark:text-red-400">
-                {{ row.skipMessage || 'Skipped' }}
-              </div>
-              <div v-if="row.topRejected" class="text-[11px] text-[var(--muted-foreground)]">
-                Top candidate rejected: "{{ row.topRejected.title }}" ({{ row.topRejected.musicVideoType }})
-              </div>
-            </template>
-
-            <!-- Inline edit form for skipped lines -->
-            <div v-if="editingLine === row.lineNumber" class="mt-2 flex flex-wrap items-center gap-2">
-              <input
-                ref="editInputRef"
-                v-model="editText"
-                type="text"
-                aria-label="Edit track line"
-                class="w-full min-w-0 flex-1 sm:w-72 sm:flex-none rounded-lg border border-[var(--input)] bg-[var(--background)] px-2.5 py-1 text-sm sm:text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
-                placeholder="Artist - Title"
-                @keyup.enter="submitRetry(row)"
-                @keyup.escape="editingLine = null"
-              />
-              <Button
-                size="sm"
-                :disabled="retryingLine === row.lineNumber"
-                @click="submitRetry(row)"
-              >
-                <RefreshCw :class="['h-3 w-3', retryingLine === row.lineNumber && 'animate-spin']" />
-                {{ retryingLine === row.lineNumber ? 'Retrying...' : 'Retry' }}
-              </Button>
-              <Button variant="ghost" size="sm" @click="editingLine = null">Cancel</Button>
+            <div v-else-if="row.topRejected" class="text-[11px] text-[var(--muted-foreground)]">
+              <template v-if="isPoordooytifyPlugin">
+                Closest match: "{{ row.topRejected.title }}"<template v-if="row.topRejected.artists.length > 0"> by {{ row.topRejected.artists.join(', ') }}</template>
+              </template>
+              <template v-else>
+                Top candidate rejected: "{{ row.topRejected.title }}"<template v-if="row.topRejected.artists.length > 0"> by {{ row.topRejected.artists.join(', ') }}</template> ({{ row.topRejected.musicVideoType }})
+              </template>
             </div>
           </div>
         </div>
 
         <!-- Right-hand actions -->
-        <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:shrink-0 pl-0">
+        <div class="flex flex-wrap items-center justify-end gap-2 w-full sm:w-auto sm:shrink-0 pl-0">
           <select
-            v-if="row.selected && row.alternatives.length > 0"
+            v-if="row.selected && row.alternatives.length > 0 && row.status !== 'skipped'"
             :value="row.selected.videoId"
             aria-label="Select alternative match"
-            class="w-full sm:w-auto sm:max-w-52 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-sm sm:text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="w-full sm:w-auto sm:max-w-52 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-sm sm:text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @change="gen.swapCandidate(row.lineNumber, ($event.target as HTMLSelectElement).value)"
           >
             <option :value="row.selected.videoId">
@@ -340,14 +373,27 @@ async function openDownloadedFolder(path: string) {
             </option>
           </select>
 
-          <Button
-            v-if="row.status === 'skipped' && editingLine !== row.lineNumber"
-            variant="outline"
-            size="sm"
-            @click="startEditRow(row)"
-          >
-            Fix & Retry
-          </Button>
+          <template v-if="row.status === 'skipped'">
+            <Button
+              v-if="row.selected || row.topRejected"
+              variant="outline"
+              size="sm"
+              class="border-emerald-500/40 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+              @click="gen.acceptSkippedRow(row.lineNumber)"
+            >
+              <Check class="h-3.5 w-3.5" />
+              Accept
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="text-red-600 hover:bg-red-500/10 hover:text-red-600 dark:text-red-400"
+              @click="gen.removeResolvedRow(row.lineNumber)"
+            >
+              <Trash2 class="h-3.5 w-3.5" />
+              Remove
+            </Button>
+          </template>
         </div>
       </div>
     </div>
@@ -355,26 +401,75 @@ async function openDownloadedFolder(path: string) {
     <!-- Publish Bar -->
     <div
       v-if="!gen.resolving && gen.resolvedRows.length > 0"
-      class="sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-3 z-20 flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-md p-3.5 sm:p-4 shadow-md sm:flex-row sm:items-center sm:justify-between"
+      :class="[
+        'sticky z-20 flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-md p-3.5 sm:p-4 shadow-md sm:flex-row sm:items-center sm:justify-between',
+        isPoordooytifyPlugin ? 'bottom-3' : 'bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-3',
+      ]"
     >
-      <div class="space-y-1 text-xs">
-        <div>
-          Ready to publish
-          <span class="font-semibold">{{ gen.rowCounts.includedMatched }}</span> tracks ·
-          Estimated API cost:
-          <span class="font-semibold">{{ estimatedPublishUnits.toLocaleString() }} units</span>
-        </div>
-        <div v-if="exceedsQuota" class="font-medium text-amber-700 dark:text-amber-300">
-          Warning: Exceeds remaining daily quota ({{ playlistStore.quota.remainingUnits.toLocaleString() }} units). Remaining tracks will be saved in History for resume.
-        </div>
-        <div v-if="!authStore.status.connected" class="text-[var(--muted-foreground)]">
-          Google account disconnected — you can still <strong>Publish to Poordooytify</strong> locally with 0 quota.
-        </div>
+      <div class="space-y-1.5 text-xs min-w-0 flex-1">
+        <template v-if="isDownloadBatchActive && activeDownloadBatch">
+          <div class="font-medium">
+            Syncing “{{ stripOwnerSuffix(activeDownloadBatch.playlistName, pluginUsername) }}” ·
+            <span class="font-semibold">{{ downloadDoneCount }} / {{ activeDownloadBatch.totalTracks }}</span>
+            tracks
+          </div>
+          <Progress
+            :value="downloadDoneCount"
+            :max="Math.max(1, activeDownloadBatch.totalTracks)"
+          />
+        </template>
+        <template v-else-if="isSelectionAlreadyPublished && activeDownloadBatch">
+          <div class="font-medium text-emerald-700 dark:text-emerald-300">
+            ✓ Published {{ activeDownloadBatch.completedCount + activeDownloadBatch.skippedCount }} tracks to Poordooytify
+          </div>
+          <div class="text-[11px] text-[var(--muted-foreground)]">
+            Change playlist name or track selection to publish again.
+          </div>
+        </template>
+        <template v-else>
+          <div>
+            Ready to publish
+            <span class="font-semibold">{{ gen.rowCounts.includedMatched }}</span> tracks
+            <template v-if="!isPoordooytifyPlugin">
+              · Estimated API cost:
+              <span class="font-semibold">{{ estimatedPublishUnits.toLocaleString() }} units</span>
+            </template>
+          </div>
+          <div v-if="!isPoordooytifyPlugin && exceedsQuota" class="font-medium text-amber-700 dark:text-amber-300">
+            Warning: Exceeds remaining daily quota ({{ playlistStore.quota.remainingUnits.toLocaleString() }} units). Remaining tracks will be saved in History for resume.
+          </div>
+          <div v-if="!isPoordooytifyPlugin && !authStore.status.connected" class="text-[var(--muted-foreground)]">
+            Google account disconnected — you can still <strong>Publish to Poordooytify</strong> locally with 0 quota.
+          </div>
+        </template>
       </div>
 
-      <div class="grid grid-cols-1 gap-2 sm:flex sm:flex-wrap sm:items-center">
+      <div class="grid grid-cols-1 gap-2 sm:flex sm:flex-wrap sm:items-center shrink-0">
         <Button
-          variant="outline"
+          v-if="isDownloadBatchActive && activeDownloadBatch"
+          variant="secondary"
+          size="lg"
+          class="w-full sm:w-auto"
+          @click="emit('navigateDownloads')"
+        >
+          <Loader2 class="h-4 w-4 animate-spin" />
+          Syncing ({{ downloadDoneCount }}/{{ activeDownloadBatch.totalTracks }}) — View Queue
+        </Button>
+
+        <Button
+          v-else-if="isSelectionAlreadyPublished"
+          variant="secondary"
+          size="lg"
+          class="w-full sm:w-auto"
+          @click="emit('navigateDownloads')"
+        >
+          <CheckCircle2 class="h-4 w-4 text-emerald-500" />
+          Published — View Queue
+        </Button>
+
+        <Button
+          v-else
+          :variant="isPoordooytifyPlugin ? 'primary' : 'outline'"
           size="lg"
           class="w-full sm:w-auto"
           :disabled="gen.startingDownload || gen.rowCounts.includedMatched === 0"
@@ -386,6 +481,7 @@ async function openDownloadedFolder(path: string) {
         </Button>
 
         <Button
+          v-if="!isPoordooytifyPlugin"
           size="lg"
           class="w-full sm:w-auto"
           :disabled="gen.publishing || gen.rowCounts.includedMatched === 0 || !authStore.status.connected"
@@ -403,11 +499,11 @@ async function openDownloadedFolder(path: string) {
         </Button>
 
         <Button
-          v-if="authStore.status.connected"
+          v-if="!isPoordooytifyPlugin && authStore.status.connected"
           variant="secondary"
           size="lg"
           class="w-full sm:w-auto"
-          :disabled="gen.publishing || gen.startingDownload || gen.rowCounts.includedMatched === 0"
+          :disabled="gen.publishing || gen.startingDownload || isDownloadBatchActive || gen.rowCounts.includedMatched === 0"
           @click="handlePublishAndDownload"
         >
           <Download class="h-4 w-4" />
@@ -417,7 +513,7 @@ async function openDownloadedFolder(path: string) {
     </div>
 
     <!-- Live Publish Progress / Completion Card -->
-    <div v-if="gen.publishing" class="space-y-2">
+    <div v-if="!isPoordooytifyPlugin && gen.publishing" class="space-y-2">
       <Progress
         :value="gen.publishProgressCompleted"
         :max="Math.max(1, gen.publishProgressTotal)"
@@ -429,7 +525,14 @@ async function openDownloadedFolder(path: string) {
     <!-- Inline Active Download Banner -->
     <div
       v-if="activeDownloadBatch"
-      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--muted)]/50 p-3.5"
+      :class="[
+        'flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5',
+        isPoordooytifyPlugin &&
+        (activeDownloadBatch.status === 'completed' ||
+          activeDownloadBatch.status === 'completedWithErrors')
+          ? 'border-emerald-500/35 bg-emerald-500/10'
+          : 'border-[var(--border)] bg-[var(--muted)]/50',
+      ]"
     >
       <div class="min-w-0 flex-1 space-y-1.5">
         <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -443,9 +546,27 @@ async function openDownloadedFolder(path: string) {
           </Badge>
           <Badge v-if="activeDownloadBatch.m3u8Path" tone="success">.m3u8 saved</Badge>
         </div>
+        <div
+          v-if="
+            isPoordooytifyPlugin &&
+            (activeDownloadBatch.status === 'completed' ||
+              activeDownloadBatch.status === 'completedWithErrors')
+          "
+          class="flex items-start gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300"
+        >
+          <CheckCircle2 class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            {{
+              activeDownloadBatch.status === 'completed'
+                ? `Your music is ready! “${stripOwnerSuffix(activeDownloadBatch.playlistName, pluginUsername)}” is now in your Poordooytify Library playlists.`
+                : `Playlist ready (${activeDownloadBatch.completedCount + activeDownloadBatch.skippedCount}/${activeDownloadBatch.totalTracks} tracks added to “${stripOwnerSuffix(activeDownloadBatch.playlistName, pluginUsername)}”).`
+            }}
+          </span>
+        </div>
         <Progress
           :value="activeDownloadBatch.completedCount + activeDownloadBatch.skippedCount + activeDownloadBatch.failedCount"
           :max="Math.max(1, activeDownloadBatch.totalTracks)"
+          :tone="activeDownloadBatch.status === 'completed' ? 'success' : 'primary'"
         />
       </div>
 
@@ -460,13 +581,13 @@ async function openDownloadedFolder(path: string) {
           Open Folder
         </Button>
         <Button variant="secondary" size="sm" @click="emit('navigateDownloads')">
-          View in Poordooytify
+          {{ isPoordooytifyPlugin ? 'View Queue' : 'View in Poordooytify' }}
         </Button>
       </div>
     </div>
 
     <div
-      v-if="gen.publishResult"
+      v-if="!isPoordooytifyPlugin && gen.publishResult"
       class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4"
     >
       <div class="space-y-1">

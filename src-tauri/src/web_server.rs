@@ -1,4 +1,4 @@
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -97,6 +97,7 @@ pub struct WebServerStatus {
     pub external_url: Option<String>,
     pub effective_tunnel_url: Option<String>,
     pub active_sessions: usize,
+    pub has_plugin_access_token: bool,
     pub tunnel: TunnelRuntimeSnapshot,
     pub last_error: Option<String>,
     pub logs: Vec<WebLogEntry>,
@@ -257,6 +258,7 @@ impl WebHostController {
             external_url: cfg.external_url,
             effective_tunnel_url,
             active_sessions,
+            has_plugin_access_token: false,
             tunnel,
             last_error: self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             logs,
@@ -613,6 +615,7 @@ fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
     Router::new()
         .route("/api/health", get(api_health))
         .route("/api/auth/login", post(api_login))
+        .route("/api/auth/plugin-login", post(api_plugin_login))
         .route("/api/auth/logout", post(api_logout))
         .route("/api/auth/google/status", get(api_google_status))
         .route("/api/auth/google/start", post(api_google_start))
@@ -633,6 +636,10 @@ fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
         .route("/api/settings", get(api_get_settings).put(api_save_settings))
         .route("/api/cache/matches", delete(api_clear_match_cache))
         .route("/api/downloads", get(api_list_downloads))
+        .route(
+            "/api/downloads/check-playlist",
+            get(api_check_existing_playlist),
+        )
         .route("/api/downloads/start", post(api_start_download))
         .route(
             "/api/downloads/playlist/{id}",
@@ -640,6 +647,10 @@ fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
         )
         .route("/api/downloads/{batch_id}/cancel", post(api_cancel_download))
         .route("/api/downloads/{batch_id}/retry", post(api_retry_download))
+        .route(
+            "/api/downloads/{batch_id}/archive",
+            get(api_download_batch_archive),
+        )
         .route(
             "/api/downloads/finished",
             delete(api_clear_finished_downloads),
@@ -750,6 +761,89 @@ async fn api_login(
     resp
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginLoginBody {
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct OwnerQuery {
+    owner: Option<String>,
+}
+
+fn verify_plugin_token_value(configured: &str, candidate: &str) -> bool {
+    let expected = configured.trim();
+    let given = candidate.trim();
+    if expected.is_empty() || expected.len() != given.len() {
+        return false;
+    }
+    expected.as_bytes().ct_eq(given.as_bytes()).into()
+}
+
+fn extract_plugin_token_header(headers: &HeaderMap) -> Option<&str> {
+    if let Some(val) = headers.get("x-poordooytify-token").and_then(|v| v.to_str().ok()) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(bearer) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+            let trimmed = bearer.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+async fn api_plugin_login(
+    State(st): State<WebRouterState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PluginLoginBody>,
+) -> Response {
+    let app_state = st.app.state::<AppState>();
+    let ip = addr.ip();
+    if !app_state.web_host.check_rate_limit(ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "Too many failed attempts. Try again in 5 minutes." })),
+        )
+            .into_response();
+    }
+
+    let configured = app_state.storage.load_secrets().plugin_access_token;
+    if configured.trim().is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Plugin access is not enabled." })),
+        )
+            .into_response();
+    }
+
+    if !verify_plugin_token_value(&configured, &body.token) {
+        app_state.web_host.record_auth_failure(ip);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Invalid plugin access token." })),
+        )
+            .into_response();
+    }
+
+    app_state.web_host.clear_auth_failures(ip);
+    let session_token = app_state.web_host.create_session();
+    let cookie = build_session_cookie_header(&session_token, false, is_https_request(&headers));
+
+    let mut resp = Json(serde_json::json!({ "authenticated": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
 async fn api_logout(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
     let app_state = st.app.state::<AppState>();
     app_state.web_host.revoke_session_headers(&headers);
@@ -765,6 +859,12 @@ fn require_auth(st: &WebRouterState, headers: &HeaderMap) -> Result<(), Response
     let app_state = st.app.state::<AppState>();
     if app_state.web_host.verify_session_headers(headers) {
         return Ok(());
+    }
+    if let Some(candidate) = extract_plugin_token_header(headers) {
+        let configured = app_state.storage.load_secrets().plugin_access_token;
+        if verify_plugin_token_value(&configured, candidate) {
+            return Ok(());
+        }
     }
     Err((
         StatusCode::UNAUTHORIZED,
@@ -1037,12 +1137,24 @@ async fn api_playlist_items(
     }
 }
 
-async fn api_list_drafts(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+async fn api_list_drafts(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Query(q): Query<OwnerQuery>,
+) -> Response {
     if let Err(r) = require_auth(&st, &headers) {
         return r;
     }
     let app_state = st.app.state::<AppState>();
-    Json(app_state.storage.load_drafts()).into_response()
+    let mut drafts = app_state.storage.load_drafts();
+    if let Some(owner) = ytm_deck_core::m3u::sanitize_owner_username(q.owner.as_deref()) {
+        drafts.retain(|d| {
+            d.owner_username
+                .as_deref()
+                .is_some_and(|do_name| do_name.eq_ignore_ascii_case(&owner))
+        });
+    }
+    Json(drafts).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1056,6 +1168,8 @@ struct SaveDraftBody {
     append_playlist_id: Option<String>,
     append_playlist_title: Option<String>,
     raw_lines: String,
+    #[serde(default)]
+    owner_username: Option<String>,
 }
 
 async fn api_save_draft(
@@ -1075,6 +1189,7 @@ async fn api_save_draft(
         body.append_playlist_id,
         body.append_playlist_title,
         body.raw_lines,
+        body.owner_username,
     );
     match app_state.storage.upsert_draft(draft.clone()) {
         Ok(_) => Json(draft).into_response(),
@@ -1164,6 +1279,8 @@ async fn api_save_settings(
         body.settings,
         body.google_client_id,
         body.google_client_secret,
+        None,
+        false,
         false,
     );
     Json(view).into_response()
@@ -1178,12 +1295,24 @@ async fn api_clear_match_cache(State(st): State<WebRouterState>, headers: Header
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
-async fn api_list_downloads(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+async fn api_list_downloads(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Query(q): Query<OwnerQuery>,
+) -> Response {
     if let Err(r) = require_auth(&st, &headers) {
         return r;
     }
     let app_state = st.app.state::<AppState>();
-    Json(app_state.downloader.list_batches()).into_response()
+    let mut batches = app_state.downloader.list_batches();
+    if let Some(owner) = ytm_deck_core::m3u::sanitize_owner_username(q.owner.as_deref()) {
+        batches.retain(|b| {
+            b.owner_username
+                .as_deref()
+                .is_some_and(|bo| bo.eq_ignore_ascii_case(&owner))
+        });
+    }
+    Json(batches).into_response()
 }
 
 async fn api_start_download(
@@ -1197,6 +1326,35 @@ async fn api_start_download(
     let app_state = st.app.state::<AppState>();
     match app_state.downloader.start_batch(req, true) {
         Ok(batch) => Json(batch).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckPlaylistQuery {
+    playlist_name: String,
+    owner: Option<String>,
+}
+
+async fn api_check_existing_playlist(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Query(q): Query<CheckPlaylistQuery>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match app_state
+        .downloader
+        .check_existing_playlist(&q.playlist_name, q.owner.as_deref())
+    {
+        Ok(res) => Json(res).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err })),
@@ -1235,6 +1393,8 @@ async fn api_start_playlist_download(
         playlist_name: body.playlist_title,
         target_dir_override: None,
         append_mode: false,
+        replace_existing: false,
+        owner_username: None,
         tracks: crate::playlist_items_to_download_inputs(items),
     };
     match app_state.downloader.start_batch(req, true) {
@@ -1285,21 +1445,174 @@ async fn api_retry_download(
     }
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn ascii_content_disposition_filename(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '(' | ')') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        "playlist.zip".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn encode_rfc5987_filename(name: &str) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(name.len());
+    for &b in name.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+async fn api_download_batch_archive(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(batch_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+
+    let app_state = st.app.state::<AppState>();
+    let (playlist_name, target_dir) =
+        match app_state.downloader.resolve_batch_archive_target(&batch_id) {
+            Ok(pair) => pair,
+            Err((code, msg)) => {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
+                return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+            }
+        };
+
+    let built = tokio::task::spawn_blocking(move || {
+        crate::downloader::build_playlist_zip_to_temp_file(&playlist_name, &target_dir)
+    })
+    .await;
+
+    let (temp_path, zip_filename, size_bytes) = match built {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+        Err(join_err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Archive task failed: {join_err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let stream_path = temp_path.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+
+        let _guard = TempFileGuard(stream_path.clone());
+        let mut file = match std::fs::File::open(&stream_path) {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = tx.blocking_send(Err(err));
+                return;
+            }
+        };
+
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+
+    let ascii_name = ascii_content_disposition_filename(&zip_filename);
+    let encoded_name = encode_rfc5987_filename(&zip_filename);
+    let content_disposition =
+        format!("attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}");
+
+    let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    *resp.status_mut() = StatusCode::OK;
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    if let Ok(len_val) = HeaderValue::from_str(&size_bytes.to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    if let Ok(cd_val) = HeaderValue::from_str(&content_disposition) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, cd_val);
+    }
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
 async fn api_clear_finished_downloads(
     State(st): State<WebRouterState>,
     headers: HeaderMap,
+    Query(q): Query<OwnerQuery>,
 ) -> Response {
     if let Err(r) = require_auth(&st, &headers) {
         return r;
     }
     let app_state = st.app.state::<AppState>();
-    Json(app_state.downloader.clear_finished()).into_response()
+    Json(app_state.downloader.clear_finished(q.owner.as_deref())).into_response()
 }
 
-async fn api_download_events(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+async fn api_download_events(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Query(q): Query<OwnerQuery>,
+) -> Response {
     if let Err(r) = require_auth(&st, &headers) {
         return r;
     }
+    let owner_filter = ytm_deck_core::m3u::sanitize_owner_username(q.owner.as_deref());
     let app_state = st.app.state::<AppState>();
     let mut rx = app_state.downloader.subscribe();
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(256);
@@ -1308,6 +1621,15 @@ async fn api_download_events(State(st): State<WebRouterState>, headers: HeaderMa
         loop {
             match rx.recv().await {
                 Ok(batch) => {
+                    if let Some(ref owner) = owner_filter {
+                        let matches = batch
+                            .owner_username
+                            .as_deref()
+                            .is_some_and(|bo| bo.eq_ignore_ascii_case(owner));
+                        if !matches {
+                            continue;
+                        }
+                    }
                     let payload =
                         serde_json::to_string(&batch).unwrap_or_else(|_| "{}".to_string());
                     if sse_tx.send(Ok(Event::default().data(payload))).await.is_err() {
@@ -1630,5 +1952,17 @@ mod tests {
         );
         assert_eq!(normalize_embedded_mime(""), "application/octet-stream");
         assert_eq!(normalize_embedded_mime("image/png"), "image/png");
+    }
+
+    #[test]
+    fn rfc5987_and_ascii_filenames_encode_spaces_quotes_and_unicode() {
+        assert_eq!(
+            encode_rfc5987_filename("Late Night \"Mix\" (90s) ♪.zip"),
+            "Late%20Night%20%22Mix%22%20%2890s%29%20%E2%99%AA.zip"
+        );
+        assert_eq!(
+            ascii_content_disposition_filename("Late Night \"Mix\" ♪.zip"),
+            "Late Night _Mix_ _.zip"
+        );
     }
 }

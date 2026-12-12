@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { encode as encodeQr } from 'uqr';
-import { Check, Copy, Download, Globe, Play, Square, X } from '@lucide/vue';
+import { Check, Copy, Download, Globe, KeyRound, Play, Square, X } from '@lucide/vue';
 import Dialog from '@/components/ui/Dialog.vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
@@ -10,6 +10,7 @@ import {
   type TunnelMode,
   type TunnelProtocol,
 } from '@/stores/webServerStore.ts';
+import { getPluginAccessToken, setPluginAccessToken } from '@/services/platform.ts';
 import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { extractCloudflareTunnelToken } from '@/utils/tunnelToken.ts';
 import { useTransientKey } from '@/utils/useTransientFlag.ts';
@@ -32,6 +33,8 @@ const tunnelProtocol = ref<TunnelProtocol>('auto');
 const autoStartTunnel = ref(true);
 const publicTunnelUrl = ref('');
 const tunnelTokenInput = ref('');
+const pluginTokenInput = ref('');
+const savingPluginToken = ref(false);
 const { activeKey: copiedKey, trigger: triggerCopiedKey } = useTransientKey(1500);
 
 watch(
@@ -48,6 +51,7 @@ watch(
       tunnelProtocol.value = webStore.tunnelConfig.protocol;
       autoStartTunnel.value = webStore.tunnelConfig.autoStartTunnel;
       publicTunnelUrl.value = webStore.tunnelConfig.publicTunnelUrl;
+      pluginTokenInput.value = await getPluginAccessToken();
     }
   }
 );
@@ -57,6 +61,34 @@ const shareUrl = computed(() => {
   if (!st?.running) return '';
   return st.effectiveTunnelUrl || st.lanUrl || st.localUrl || '';
 });
+
+const pluginExampleUrl = computed(() => {
+  const base = (shareUrl.value || 'https://ytm-deck.example.com').replace(/\/+$/, '');
+  const tok = pluginTokenInput.value.trim();
+  const suffix = tok ? `&token=${encodeURIComponent(tok)}` : '';
+  return `${base}/?client=poordooytify&username=hubert17&theme=dark${suffix}`;
+});
+
+function generatePluginToken() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  pluginTokenInput.value = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function savePluginToken(clear = false) {
+  savingPluginToken.value = true;
+  webStore.error = null;
+  try {
+    const val = clear ? null : pluginTokenInput.value.trim() || null;
+    await setPluginAccessToken(val);
+    if (clear) pluginTokenInput.value = '';
+    await webStore.refresh();
+  } catch (e) {
+    webStore.error = e instanceof Error ? e.message : String(e);
+  } finally {
+    savingPluginToken.value = false;
+  }
+}
 
 const qrData = computed(() => {
   if (!props.open || !shareUrl.value) return null;
@@ -121,7 +153,7 @@ async function toggleServer() {
       <div class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 font-semibold">
-            <Globe class="h-4 w-4 text-rose-500" />
+            <Globe class="h-4 w-4 text-[var(--primary)]" />
             Embedded Axum Server
           </div>
           <Badge :tone="webStore.status?.running ? 'success' : 'neutral'">
@@ -135,14 +167,14 @@ async function toggleServer() {
             <input
               v-model.number="port"
               type="number"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             />
           </div>
           <div class="space-y-1">
             <label class="text-xs text-[var(--muted-foreground)]">Bind Mode</label>
             <select
               v-model="bindMode"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
               <option value="localhost">Localhost only (127.0.0.1)</option>
               <option value="lan">LAN (0.0.0.0)</option>
@@ -150,7 +182,7 @@ async function toggleServer() {
           </div>
           <div class="flex items-end pb-1">
             <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
-              <input v-model="requirePasscode" type="checkbox" class="h-4 w-4 accent-rose-600" />
+              <input v-model="requirePasscode" type="checkbox" class="h-4 w-4 accent-[var(--primary)]" />
               <span>Require Passcode</span>
             </label>
           </div>
@@ -230,7 +262,7 @@ async function toggleServer() {
             <label class="text-xs text-[var(--muted-foreground)]">Tunnel Mode</label>
             <select
               v-model="tunnelMode"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
               <option value="external">External / Disabled</option>
               <option value="quickTunnel">Quick Tunnel (*.trycloudflare.com)</option>
@@ -241,7 +273,7 @@ async function toggleServer() {
             <label class="text-xs text-[var(--muted-foreground)]">Protocol</label>
             <select
               v-model="tunnelProtocol"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
               <option value="auto">Auto</option>
               <option value="quic">QUIC</option>
@@ -262,7 +294,7 @@ async function toggleServer() {
               v-model="tunnelTokenInput"
               type="password"
               placeholder="Paste token or cloudflared service command"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             />
           </div>
           <div class="space-y-1">
@@ -271,13 +303,13 @@ async function toggleServer() {
               v-model="publicTunnelUrl"
               type="url"
               placeholder="https://ytm.example.com"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             />
           </div>
         </div>
 
         <label class="inline-flex items-center gap-2 text-xs cursor-pointer">
-          <input v-model="autoStartTunnel" type="checkbox" class="h-4 w-4 accent-rose-600" />
+          <input v-model="autoStartTunnel" type="checkbox" class="h-4 w-4 accent-[var(--primary)]" />
           <span>Auto-start tunnel when Web Host starts</span>
         </label>
 
@@ -334,6 +366,52 @@ async function toggleServer() {
           >
             <X class="h-3.5 w-3.5" />
           </button>
+        </div>
+      </div>
+
+      <!-- Poordooytify Plugin Access -->
+      <div class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 font-semibold">
+            <KeyRound class="h-4 w-4 text-[var(--primary)]" />
+            Poordooytify Plugin Access
+          </div>
+          <Badge :tone="webStore.status?.hasPluginAccessToken ? 'success' : 'neutral'">
+            {{ webStore.status?.hasPluginAccessToken ? 'Token Active' : 'No Plugin Token' }}
+          </Badge>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+          Optional static token allowing Poordooytify WebView to auto-unlock when Require Passcode is enabled (via <code class="font-mono">?token=</code> or <code class="font-mono">X-Poordooytify-Token</code>).
+        </p>
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            v-model="pluginTokenInput"
+            type="text"
+            placeholder="Optional 32-char plugin token"
+            class="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+          />
+          <Button variant="outline" size="sm" @click="generatePluginToken">Generate</Button>
+          <Button size="sm" :disabled="savingPluginToken" @click="savePluginToken(false)">Save</Button>
+          <Button
+            v-if="pluginTokenInput.trim() || webStore.status?.hasPluginAccessToken"
+            variant="ghost"
+            size="sm"
+            :disabled="savingPluginToken"
+            @click="savePluginToken(true)"
+          >
+            Clear
+          </Button>
+        </div>
+        <div class="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3 space-y-1.5">
+          <div class="text-[11px] uppercase tracking-wider text-[var(--muted-foreground)]">
+            Example Plugin URL
+          </div>
+          <div class="font-mono text-xs break-all select-text">{{ pluginExampleUrl }}</div>
+          <Button variant="outline" size="sm" @click="copyValue('pluginUrl', pluginExampleUrl)">
+            <Check v-if="copiedKey === 'pluginUrl'" class="h-3.5 w-3.5 text-emerald-500" />
+            <Copy v-else class="h-3.5 w-3.5" />
+            {{ copiedKey === 'pluginUrl' ? 'Copied!' : 'Copy Plugin URL' }}
+          </Button>
         </div>
       </div>
     </div>

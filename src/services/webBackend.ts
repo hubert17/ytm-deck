@@ -1,8 +1,10 @@
 import { ref } from 'vue';
+import { pluginUsername } from '../utils/clientContext.ts';
 import type {
   DownloadBatchSnapshot,
   DownloadToolsStatus,
   DraftPlaylist,
+  ExistingLibraryPlaylistCheck,
   GoogleAuthStatus,
   JobEvent,
   PublicSettingsView,
@@ -106,6 +108,30 @@ export async function loginWithPasscode(passcode: string): Promise<boolean> {
   }
   webAuthError.value = message;
   return false;
+}
+
+export async function loginWithPluginToken(token: string): Promise<boolean> {
+  webAuthError.value = null;
+  try {
+    const resp = await fetch('/api/auth/plugin-login', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    if (resp.ok) {
+      webAuthenticated.value = true;
+      webAuthError.value = null;
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function ownerQs(): string {
+  return pluginUsername ? `?owner=${encodeURIComponent(pluginUsername)}` : '';
 }
 
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -220,11 +246,14 @@ export const webTransport: YtmDeckTransport = {
     apiJson<YouTubePlaylistItemSummary[]>(
       `/api/playlists/${encodeURIComponent(playlistId)}/items`
     ),
-  listDrafts: () => apiJson<DraftPlaylist[]>('/api/drafts'),
+  listDrafts: () => apiJson<DraftPlaylist[]>(`/api/drafts${ownerQs()}`),
   saveDraft: (input: SaveDraftInput) =>
     apiJson<DraftPlaylist>('/api/drafts', {
       method: 'POST',
-      body: JSON.stringify(input),
+      body: JSON.stringify({
+        ...input,
+        ownerUsername: input.ownerUsername ?? pluginUsername ?? null,
+      }),
     }),
   deleteDraft: async (id) => {
     await apiJson(`/api/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -247,11 +276,24 @@ export const webTransport: YtmDeckTransport = {
   installDownloadTools: () =>
     Promise.reject(new Error('Installing or updating binaries is only available in the desktop app.')),
   checkDownloadToolsUpdates: () => apiJson<DownloadToolsStatus>('/api/downloads/tools'),
-  listDownloads: () => apiJson<DownloadBatchSnapshot[]>('/api/downloads'),
+  listDownloads: () => apiJson<DownloadBatchSnapshot[]>(`/api/downloads${ownerQs()}`),
+  checkExistingLibraryPlaylist: (playlistName, ownerUsername) => {
+    const params = new URLSearchParams({ playlistName });
+    const owner = ownerUsername ?? pluginUsername;
+    if (owner) {
+      params.set('owner', owner);
+    }
+    return apiJson<ExistingLibraryPlaylistCheck>(
+      `/api/downloads/check-playlist?${params.toString()}`
+    );
+  },
   startDownloadBatch: (req: StartDownloadRequest) =>
     apiJson<DownloadBatchSnapshot>('/api/downloads/start', {
       method: 'POST',
-      body: JSON.stringify(req),
+      body: JSON.stringify({
+        ...req,
+        ownerUsername: req.ownerUsername ?? pluginUsername ?? null,
+      }),
     }),
   startPlaylistDownload: (playlistId, playlistTitle) =>
     apiJson<DownloadBatchSnapshot>(`/api/downloads/playlist/${encodeURIComponent(playlistId)}`, {
@@ -267,9 +309,9 @@ export const webTransport: YtmDeckTransport = {
       method: 'POST',
     }),
   clearFinishedDownloads: () =>
-    apiJson<DownloadBatchSnapshot[]>('/api/downloads/finished', { method: 'DELETE' }),
+    apiJson<DownloadBatchSnapshot[]>(`/api/downloads/finished${ownerQs()}`, { method: 'DELETE' }),
   subscribeDownloads: async (onBatch) => {
-    const source = new EventSource('/api/downloads/events', { withCredentials: true });
+    const source = new EventSource(`/api/downloads/events${ownerQs()}`, { withCredentials: true });
     source.onmessage = (msg) => {
       try {
         const batch = JSON.parse(msg.data) as DownloadBatchSnapshot;

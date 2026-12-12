@@ -6,6 +6,7 @@ import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { openExternalUrl } from '@/services/platform.ts';
+import { isPoordooytifyPlugin } from '@/utils/clientContext.ts';
 import {
   AI_CHAT_TARGETS,
   buildAiPlaylistPrompt,
@@ -46,6 +47,7 @@ const promptContext = computed<AiPromptContext>(() => ({
   appendPlaylistItemCount: gen.appendPlaylistItemCount,
   rawLines: gen.rawLines,
   includeContext: includeContext.value,
+  brand: isPoordooytifyPlugin ? 'poordooytify' : 'ytm-deck',
 }));
 
 const contextSummary = computed(() => summarizeAiPromptContext(promptContext.value));
@@ -77,7 +79,7 @@ async function handleCopy() {
 
       <div class="flex flex-wrap items-center justify-between gap-2">
         <label class="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-          <input v-model="includeContext" type="checkbox" class="h-4 w-4 accent-rose-600" />
+          <input v-model="includeContext" type="checkbox" class="h-4 w-4 accent-[var(--primary)]" />
           <span>Include current form context</span>
         </label>
         <Badge :tone="contextSummary.hasContext && includeContext ? 'accent' : 'neutral'">

@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ref } from 'vue';
-import { Disc3, Lock } from '@lucide/vue';
+import { Disc3, ListMusic, Lock } from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
 import {
   formatPasscodeInput,
   loginWithPasscode,
   webAuthError,
 } from '@/services/webBackend.ts';
+import { isPoordooytifyPlugin } from '@/utils/clientContext.ts';
 
 const passcode = ref('');
 const submitting = ref(false);
@@ -36,17 +37,24 @@ async function handleSubmit() {
       @submit.prevent="handleSubmit"
     >
       <div class="flex items-center gap-3">
-        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-rose-600 text-white">
-          <Disc3 class="h-5 w-5" />
+        <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)]">
+          <ListMusic v-if="isPoordooytifyPlugin" class="h-5 w-5" />
+          <Disc3 v-else class="h-5 w-5" />
         </div>
         <div>
-          <h1 class="text-base font-bold">YTM-Deck Web Access</h1>
-          <p class="text-xs text-[var(--muted-foreground)]">Enter host passcode to unlock</p>
+          <h1 class="text-base font-bold">
+            {{ isPoordooytifyPlugin ? 'Playlist Builder Access' : 'YTM-Deck Web Access' }}
+          </h1>
+          <p class="text-xs text-[var(--muted-foreground)]">
+            {{ isPoordooytifyPlugin ? 'Enter access code to continue' : 'Enter host passcode to unlock' }}
+          </p>
         </div>
       </div>
 
       <div class="space-y-1.5">
-        <label class="text-xs font-medium text-[var(--muted-foreground)]">Passcode</label>
+        <label class="text-xs font-medium text-[var(--muted-foreground)]">
+          {{ isPoordooytifyPlugin ? 'Access Code' : 'Passcode' }}
+        </label>
         <div class="relative">
           <Lock class="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--muted-foreground)]" />
           <input
@@ -55,7 +63,7 @@ async function handleSubmit() {
             autocomplete="off"
             spellcheck="false"
             placeholder="XXXX-XXXX"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] py-2.5 pl-9 pr-3 font-mono text-base sm:text-sm tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] py-2.5 pl-9 pr-3 font-mono text-base sm:text-sm tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @input="handleInput"
           />
         </div>
@@ -66,7 +74,13 @@ async function handleSubmit() {
       </div>
 
       <Button type="submit" class="w-full" :disabled="submitting || passcode.length < 4">
-        {{ submitting ? 'Verifying...' : 'Unlock YTM-Deck' }}
+        {{
+          submitting
+            ? 'Verifying...'
+            : isPoordooytifyPlugin
+              ? 'Unlock'
+              : 'Unlock YTM-Deck'
+        }}
       </Button>
     </form>
   </div>

@@ -161,6 +161,12 @@ pub struct RejectedCandidatePreview {
     pub video_id: String,
     pub title: String,
     pub artists: Vec<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub duration_sec: Option<u32>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
     pub music_video_type: MusicVideoType,
     pub reason: String,
 }
@@ -409,6 +415,10 @@ pub struct AppSettings {
     #[serde(default = "default_download_concurrency")]
     pub download_concurrency: u8,
     pub download_cookies_path: Option<String>,
+    #[serde(default)]
+    pub navidrome_url: Option<String>,
+    #[serde(default)]
+    pub navidrome_username: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -422,6 +432,8 @@ impl Default for AppSettings {
             download_base_dir: None,
             download_concurrency: default_download_concurrency(),
             download_cookies_path: None,
+            navidrome_url: None,
+            navidrome_username: None,
         }
     }
 }
@@ -437,6 +449,8 @@ pub struct DraftPlaylist {
     pub append_playlist_title: Option<String>,
     pub raw_lines: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub owner_username: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,6 +526,8 @@ pub struct SecretsData {
     pub google_needs_reconnect: bool,
     pub google_last_error: Option<String>,
     pub google_channel: Option<ChannelProfile>,
+    pub navidrome_password: String,
+    pub plugin_access_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -525,6 +541,12 @@ pub struct PublicSettingsView {
     pub resolved_download_base_dir: String,
     pub default_download_base_dir: String,
     pub has_cookies_file: bool,
+    #[serde(default)]
+    pub has_navidrome_password: bool,
+    #[serde(default)]
+    pub navidrome_configured: bool,
+    #[serde(default)]
+    pub has_plugin_access_token: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -543,12 +565,25 @@ pub struct DownloadTrackInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExistingLibraryPlaylistCheck {
+    pub exists: bool,
+    pub playlist_name: String,
+    pub existing_track_count: usize,
+    pub suggested_new_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StartDownloadRequest {
     pub playlist_name: String,
     #[serde(default)]
     pub target_dir_override: Option<String>,
     #[serde(default)]
     pub append_mode: bool,
+    #[serde(default)]
+    pub replace_existing: bool,
+    #[serde(default)]
+    pub owner_username: Option<String>,
     pub tracks: Vec<DownloadTrackInput>,
 }
 
@@ -615,6 +650,14 @@ pub struct DownloadBatchSnapshot {
     pub target_dir: String,
     pub m3u8_path: Option<String>,
     pub append_mode: bool,
+    #[serde(default)]
+    pub replace_existing: bool,
+    #[serde(default)]
+    pub owner_username: Option<String>,
+    #[serde(default)]
+    pub navidrome_scan_status: Option<String>,
+    #[serde(default)]
+    pub navidrome_scan_error: Option<String>,
     pub status: DownloadBatchStatus,
     pub created_at: String,
     pub finished_at: Option<String>,
@@ -724,5 +767,53 @@ mod tests {
         assert_eq!(settings.download_base_dir, None);
         assert_eq!(settings.download_concurrency, 4);
         assert_eq!(settings.download_cookies_path, None);
+        assert_eq!(settings.navidrome_url, None);
+        assert_eq!(settings.navidrome_username, None);
+    }
+
+    #[test]
+    fn legacy_draft_and_download_structs_deserialize_without_new_fields() {
+        let draft_json = r#"{
+            "id": "d1",
+            "name": "Late Night",
+            "description": "",
+            "privacy": "public",
+            "appendPlaylistId": null,
+            "appendPlaylistTitle": null,
+            "rawLines": "Artist - Song",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }"#;
+        let draft: DraftPlaylist = serde_json::from_str(draft_json).unwrap();
+        assert_eq!(draft.owner_username, None);
+
+        let req_json = r#"{
+            "playlistName": "Mix",
+            "tracks": []
+        }"#;
+        let req: StartDownloadRequest = serde_json::from_str(req_json).unwrap();
+        assert_eq!(req.owner_username, None);
+        assert!(!req.replace_existing);
+
+        let batch_json = r#"{
+            "id": "b1",
+            "playlistName": "Mix",
+            "targetDir": "/tmp/Mix",
+            "m3u8Path": null,
+            "appendMode": false,
+            "status": "completed",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "finishedAt": null,
+            "totalTracks": 0,
+            "completedCount": 0,
+            "skippedCount": 0,
+            "failedCount": 0,
+            "tracks": [],
+            "error": null
+        }"#;
+        let batch: DownloadBatchSnapshot = serde_json::from_str(batch_json).unwrap();
+        assert_eq!(batch.owner_username, None);
+        assert!(!batch.replace_existing);
+        assert_eq!(batch.navidrome_scan_status, None);
+        assert_eq!(batch.navidrome_scan_error, None);
     }
 }

@@ -53,6 +53,7 @@ export interface WebServerStatus {
   externalUrl: string | null;
   effectiveTunnelUrl: string | null;
   activeSessions: number;
+  hasPluginAccessToken?: boolean;
   tunnel: TunnelRuntimeSnapshot;
   lastError: string | null;
   logs: WebLogEntry[];

@@ -26,7 +26,9 @@ test('buildAiPlaylistPrompt returns clean chat-ready prompt without YAML frontma
   assert.match(prompt, /\*\*About YTM-Deck:\*\* YTM-Deck is a YouTube Music playlist generator and importer/);
   assert.match(prompt, /official YouTube Music studio Art Tracks/);
   assert.match(prompt, /## Step 1: Intake and Plan/);
+  assert.match(prompt, /Artist repeat policy \(soft max 3\)/);
   assert.match(prompt, /## Step 2: Grill-Me Refinement Loop/);
+  assert.match(prompt, /Personalize your examples naturally/);
   assert.match(prompt, /native interactive radio-button \/ multiple-choice option widgets/);
   assert.match(prompt, /do NOT output raw HTML, JavaScript, or Canvas\/artifact code/);
   assert.match(prompt, /"Next step"/);
@@ -39,6 +41,8 @@ test('buildAiPlaylistPrompt returns clean chat-ready prompt without YAML frontma
   assert.match(prompt, /\(Live\)/);
   assert.match(prompt, /\(Acoustic\)/);
   assert.match(prompt, /## Start Here/);
+  assert.match(prompt, /tailor 2–3 of those starter examples/);
+  assert.match(prompt, /32 characters max/);
   assert.match(prompt, /\*\*Playlist title & description:\*\* .*separate plain-text fenced code block \(```text\)/);
   assert.equal(prompt.includes('## Current Playlist Context'), false);
 });
@@ -60,6 +64,7 @@ test('buildAiPlaylistPrompt requests only missing title/description in new mode'
       playlistDescription: 'Atmospheric alt-rock and trip-hop FM staples',
     })
   );
+  assert.match(descOnlyPrompt, /32 characters max/);
   assert.match(descOnlyPrompt, /\*\*Playlist title:\*\* .*separate plain-text fenced code block \(```text\)/);
   assert.equal(descOnlyPrompt.includes('**Playlist description:**'), false);
   assert.equal(descOnlyPrompt.includes('**Playlist title & description:**'), false);
@@ -138,6 +143,7 @@ test('includeContext: false omits form context while summarizeAiPromptContext st
 
   const prompt = buildAiPlaylistPrompt(ctx);
   assert.match(prompt, /## Start Here/);
+  assert.match(prompt, /tailor 2–3 of those starter examples/);
   assert.match(prompt, /\*\*Playlist title & description:\*\*/);
   assert.equal(prompt.includes('Indie Morning'), false);
   assert.equal(prompt.includes('Phoenix - 1901'), false);

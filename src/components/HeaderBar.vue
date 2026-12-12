@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import {
+  Bookmark,
   Disc3,
   Download,
   Globe,
@@ -21,6 +22,7 @@ import { useDownloadStore } from '@/stores/downloadStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useWebServerStore } from '@/stores/webServerStore.ts';
 import { isDesktopHostRef } from '@/services/platform.ts';
+import { isPoordooytifyPlugin, pluginUsername } from '@/utils/clientContext.ts';
 import type { ThemePreference } from '@/utils/theme.ts';
 
 export type ActiveTab = 'generator' | 'playlists' | 'downloads' | 'history';
@@ -60,17 +62,85 @@ const webBadgeDotClass = computed(() => {
   const st = webStore.status;
   if (!st?.running) return 'bg-[var(--muted-foreground)]/60';
   if (st.tunnel.status === 'connected') return 'bg-emerald-500';
-  return 'bg-rose-500';
+  return 'bg-[var(--primary)]';
 });
 </script>
 
 <template>
+  <!-- Poordooytify Plugin Compact Header -->
+  <header
+    v-if="isPoordooytifyPlugin"
+    class="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-md pt-[env(safe-area-inset-top)]"
+  >
+    <div class="mx-auto flex max-w-6xl items-center justify-between gap-2 px-3 py-2 sm:px-4">
+      <nav
+        aria-label="Plugin navigation"
+        class="grid flex-1 sm:flex-none sm:inline-flex grid-cols-3 items-center gap-1 rounded-xl bg-[var(--muted)] p-1"
+      >
+        <button
+          type="button"
+          :class="[
+            'flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+            activeTab === 'generator'
+              ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs'
+              : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+          ]"
+          @click="emit('update:activeTab', 'generator')"
+        >
+          <PlusSquare class="h-3.5 w-3.5" />
+          <span>Create</span>
+        </button>
+        <button
+          type="button"
+          :class="[
+            'flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+            activeTab === 'downloads'
+              ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs'
+              : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+          ]"
+          @click="emit('update:activeTab', 'downloads')"
+        >
+          <Download class="h-3.5 w-3.5" />
+          <span>Queue</span>
+          <span
+            v-if="downloadStore.activeBatchCount > 0"
+            class="inline-flex items-center gap-1 rounded-full bg-[var(--primary)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--primary-foreground)]"
+          >
+            <span class="h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
+            {{ downloadStore.activeBatchCount }}
+          </span>
+        </button>
+        <button
+          type="button"
+          :class="[
+            'flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+            activeTab === 'history'
+              ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs'
+              : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+          ]"
+          @click="emit('update:activeTab', 'history')"
+        >
+          <Bookmark class="h-3.5 w-3.5" />
+          <span>Drafts</span>
+        </button>
+      </nav>
+
+      <span
+        v-if="pluginUsername"
+        class="hidden sm:inline-flex items-center rounded-full border border-[var(--border)] bg-[var(--muted)] px-2.5 py-1 text-[11px] font-medium text-[var(--muted-foreground)]"
+      >
+        @{{ pluginUsername }}
+      </span>
+    </div>
+  </header>
+
+  <template v-else>
   <header class="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--card)]/90 backdrop-blur-md pt-[env(safe-area-inset-top)]">
     <div class="mx-auto flex max-w-6xl items-center justify-between gap-2 px-3 py-2.5 sm:px-4 md:flex-wrap md:gap-3 md:py-3">
       <!-- Brand + Primary Tabs -->
       <div class="flex items-center gap-3 md:gap-5 min-w-0">
         <div class="flex items-center gap-2 sm:gap-2.5 shrink-0">
-          <div class="flex h-8 w-8 md:h-9 md:w-9 items-center justify-center rounded-xl bg-rose-600 text-white shadow-sm">
+          <div class="flex h-8 w-8 md:h-9 md:w-9 items-center justify-center rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm">
             <Disc3 class="h-4 w-4 md:h-5 md:w-5" />
           </div>
           <div>
@@ -120,7 +190,7 @@ const webBadgeDotClass = computed(() => {
             Poordooytify
             <span
               v-if="downloadStore.activeBatchCount > 0"
-              class="inline-flex items-center gap-1 rounded-full bg-rose-600 px-1.5 py-0.2 text-[10px] font-semibold text-white"
+              class="inline-flex items-center gap-1 rounded-full bg-[var(--primary)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--primary-foreground)]"
             >
               <span class="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
               {{ downloadStore.activeBatchCount }}
@@ -145,6 +215,7 @@ const webBadgeDotClass = computed(() => {
       <!-- Status Pills & Controls -->
       <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
         <div
+          v-if="isDesktopHostRef"
           class="hidden sm:flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--muted)] px-3 py-1 text-xs"
           :title="`YouTube Data API v3 daily quota (${playlistStore.quota.pacificDate}) — resets in ${quotaHoursLeft}`"
         >
@@ -156,9 +227,10 @@ const webBadgeDotClass = computed(() => {
         </div>
 
         <button
+          v-if="isDesktopHostRef"
           type="button"
           aria-label="Google connection settings"
-          class="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 cursor-pointer"
+          class="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] cursor-pointer"
           @click="emit('openSettings')"
         >
           <Badge v-if="authStore.status.needsReconnect" tone="warning">
@@ -197,7 +269,14 @@ const webBadgeDotClass = computed(() => {
           <Monitor v-else class="h-4 w-4" />
         </Button>
 
-        <Button variant="ghost" size="icon" title="Settings" aria-label="Open settings" @click="emit('openSettings')">
+        <Button
+          v-if="isDesktopHostRef"
+          variant="ghost"
+          size="icon"
+          title="Settings"
+          aria-label="Open settings"
+          @click="emit('openSettings')"
+        >
           <Settings class="h-4 w-4" />
         </Button>
       </div>
@@ -250,7 +329,7 @@ const webBadgeDotClass = computed(() => {
           <Download class="h-4 w-4" />
           <span
             v-if="downloadStore.activeBatchCount > 0"
-            class="absolute -right-2.5 -top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-600 px-1 text-[9px] font-semibold text-white"
+            class="absolute -right-2.5 -top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--primary)] px-1 text-[9px] font-semibold text-[var(--primary-foreground)]"
           >
             {{ downloadStore.activeBatchCount }}
           </span>
@@ -272,4 +351,5 @@ const webBadgeDotClass = computed(() => {
       </button>
     </div>
   </nav>
+  </template>
 </template>

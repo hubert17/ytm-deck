@@ -15,7 +15,8 @@ import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
-import { openExternalUrl, type DraftPlaylist, type RunHistoryEntry } from '@/services/platform.ts';
+import { isDesktopHostRef, openExternalUrl, type DraftPlaylist, type RunHistoryEntry } from '@/services/platform.ts';
+import { isPoordooytifyPlugin } from '@/utils/clientContext.ts';
 import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { useConfirmAction, useTransientKey } from '@/utils/useTransientFlag.ts';
 
@@ -106,10 +107,13 @@ async function handleResume(entry: RunHistoryEntry) {
         >
           <div class="space-y-1 min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
-              <Bookmark class="h-4 w-4 shrink-0 text-rose-500" />
+              <Bookmark class="h-4 w-4 shrink-0 text-[var(--primary)]" />
               <span class="font-medium text-sm truncate">{{ draft.name || 'Untitled Draft' }}</span>
-              <Badge tone="neutral">{{ draft.privacy }}</Badge>
-              <Badge v-if="draft.appendPlaylistId" tone="accent">Append</Badge>
+              <Badge v-if="!isPoordooytifyPlugin" tone="neutral">{{ draft.privacy }}</Badge>
+              <Badge v-if="!isPoordooytifyPlugin && draft.appendPlaylistId" tone="accent">Append</Badge>
+              <Badge v-if="isDesktopHostRef && draft.ownerUsername" tone="neutral">
+                @{{ draft.ownerUsername }}
+              </Badge>
             </div>
             <div class="text-xs text-[var(--muted-foreground)]">
               Updated {{ updatedLabel }} · {{ lineCount }} lines
@@ -119,7 +123,7 @@ async function handleResume(entry: RunHistoryEntry) {
           <div class="flex flex-wrap items-center gap-2 shrink-0">
             <Button variant="secondary" size="sm" @click="loadDraftIntoGenerator(draft)">
               <FolderOpen class="h-3.5 w-3.5" />
-              Open in Generator
+              {{ isPoordooytifyPlugin ? 'Open in Create' : 'Open in Generator' }}
             </Button>
             <Button
               :variant="confirmingKey === `draft:${draft.id}` ? 'danger' : 'ghost'"
@@ -136,7 +140,10 @@ async function handleResume(entry: RunHistoryEntry) {
     </section>
 
     <!-- Run History -->
-    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4">
+    <section
+      v-if="!isPoordooytifyPlugin"
+      class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4"
+    >
       <div>
         <h2 class="text-base font-semibold">Generation Run History</h2>
         <p class="text-xs text-[var(--muted-foreground)]">

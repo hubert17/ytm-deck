@@ -30,6 +30,7 @@ import {
   type DownloadTrackState,
   type DownloadTrackStatus,
 } from '@/services/platform.ts';
+import { isPoordooytifyPlugin, pluginUsername, stripOwnerSuffix } from '@/utils/clientContext.ts';
 
 const emit = defineEmits<{
   (e: 'navigateGenerator'): void;
@@ -215,6 +216,32 @@ async function openFolder(path: string) {
     downloadStore.actionError = e instanceof Error ? e.message : String(e);
   }
 }
+
+const preparingZip = ref<Record<string, boolean>>({});
+
+function canDownloadBatchZip(batch: DownloadBatchSnapshot): boolean {
+  return (
+    !isPoordooytifyPlugin &&
+    !isDesktopHostRef.value &&
+    (batch.status === 'completed' || batch.status === 'completedWithErrors') &&
+    batch.completedCount + batch.skippedCount > 0
+  );
+}
+
+function handleDownloadZip(batch: DownloadBatchSnapshot) {
+  if (preparingZip.value[batch.id]) return;
+  preparingZip.value[batch.id] = true;
+  const url = `/api/downloads/${encodeURIComponent(batch.id)}/archive`;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = '';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => {
+    preparingZip.value[batch.id] = false;
+  }, 2500);
+}
 </script>
 
 <template>
@@ -222,19 +249,29 @@ async function openFolder(path: string) {
     <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 class="text-base font-semibold">Poordooytify Library Sync</h2>
+          <h2 class="text-base font-semibold">
+            {{ isPoordooytifyPlugin ? 'Sync Queue' : 'Poordooytify Library Sync' }}
+          </h2>
           <p class="text-xs text-[var(--muted-foreground)]">
-            Publishes studio-master OPUS audio with embedded metadata, square cover art, and relative-path <code class="font-mono">.m3u8</code> playlists to your Poordooytify library.
+            <template v-if="isPoordooytifyPlugin">
+              Tracks are downloaded as studio-master audio with embedded metadata, cover art, and library playlists.
+            </template>
+            <template v-else>
+              Publishes studio-master OPUS audio with embedded metadata, square cover art, and relative-path <code class="font-mono">.m3u8</code> playlists to your Poordooytify library.
+            </template>
           </p>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <label class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]">
+          <label
+            v-if="isDesktopHostRef"
+            class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]"
+          >
             <span>Concurrency:</span>
             <select
               :value="currentConcurrency"
               aria-label="Concurrent downloads"
-              class="rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs font-medium text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs font-medium text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
               @change="handleConcurrencyChange"
             >
               <option :value="1">1</option>
@@ -273,7 +310,12 @@ async function openFolder(path: string) {
               Download tools missing: {{ missingTools.join(', ') }}
             </div>
             <div class="text-[var(--muted-foreground)]">
-              YTM-Deck auto-installs SHA-256 verified <code class="font-mono">yt-dlp</code>, <code class="font-mono">ffmpeg</code>, and <code class="font-mono">deno</code> on your first download, or you can install them now.
+              <template v-if="isPoordooytifyPlugin">
+                Required media tools (<code class="font-mono">yt-dlp</code>, <code class="font-mono">ffmpeg</code>, <code class="font-mono">deno</code>) are not installed on the host yet.
+              </template>
+              <template v-else>
+                YTM-Deck auto-installs SHA-256 verified <code class="font-mono">yt-dlp</code>, <code class="font-mono">ffmpeg</code>, and <code class="font-mono">deno</code> on your first download, or you can install them now.
+              </template>
             </div>
           </div>
         </div>
@@ -313,13 +355,20 @@ async function openFolder(path: string) {
       >
         <FileAudio class="mx-auto h-8 w-8 text-[var(--muted-foreground)]" />
         <div class="space-y-1">
-          <div class="text-sm font-medium">Nothing published to Poordooytify yet</div>
+          <div class="text-sm font-medium">
+            {{ isPoordooytifyPlugin ? 'Nothing in your queue yet' : 'Nothing published to Poordooytify yet' }}
+          </div>
           <p class="text-xs text-[var(--muted-foreground)]">
-            Resolve songs in Generator (no Google sign-in needed!) and click <strong>Publish to Poordooytify</strong>, or publish any playlist from <strong>My Playlists</strong>.
+            <template v-if="isPoordooytifyPlugin">
+              Create a playlist in the <strong>Create</strong> tab and tap <strong>Publish to Poordooytify</strong>.
+            </template>
+            <template v-else>
+              Resolve songs in Generator (no Google sign-in needed!) and click <strong>Publish to Poordooytify</strong>, or publish any playlist from <strong>My Playlists</strong>.
+            </template>
           </p>
         </div>
         <Button variant="outline" size="sm" @click="emit('navigateGenerator')">
-          Go to Generator
+          {{ isPoordooytifyPlugin ? 'Go to Create' : 'Go to Generator' }}
         </Button>
       </div>
 
@@ -361,8 +410,25 @@ async function openFolder(path: string) {
                   <ListMusic class="h-3 w-3 shrink-0" />
                   <span class="max-w-[200px] sm:max-w-none truncate">{{ m3u8Filename(batch.m3u8Path) }}</span>
                 </Badge>
+                <Badge v-if="batch.navidromeScanStatus === 'triggered'" tone="success">
+                  Library scanned
+                </Badge>
+                <Badge
+                  v-else-if="batch.navidromeScanStatus === 'failed'"
+                  tone="warning"
+                  :title="batch.navidromeScanError || 'Navidrome scan failed'"
+                >
+                  Scan failed
+                </Badge>
+                <Badge v-if="isDesktopHostRef && batch.ownerUsername" tone="neutral">
+                  @{{ batch.ownerUsername }}
+                </Badge>
               </div>
-              <div class="text-[11px] font-mono text-[var(--muted-foreground)] truncate" :title="batch.targetDir">
+              <div
+                v-if="isDesktopHostRef"
+                class="text-[11px] font-mono text-[var(--muted-foreground)] truncate"
+                :title="batch.targetDir"
+              >
                 {{ batch.targetDir }}
               </div>
               <div v-if="batch.error" class="text-xs text-red-600 dark:text-red-400">
@@ -412,6 +478,40 @@ async function openFolder(path: string) {
             :tone="batch.status === 'completed' ? 'success' : 'primary'"
           />
 
+          <div
+            v-if="
+              isPoordooytifyPlugin &&
+              (batch.status === 'completed' || batch.status === 'completedWithErrors')
+            "
+            class="flex items-start gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <CheckCircle2 class="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+            <span>
+              {{
+                batch.status === 'completed'
+                  ? `Your music is ready! “${stripOwnerSuffix(batch.playlistName, pluginUsername)}” is now in your Poordooytify Library playlists. Open Library → Playlists to start listening.`
+                  : `${batch.completedCount + batch.skippedCount} of ${batch.totalTracks} tracks are ready in “${stripOwnerSuffix(batch.playlistName, pluginUsername)}”. You can retry failed tracks above.`
+              }}
+            </span>
+          </div>
+
+          <div
+            v-if="canDownloadBatchZip(batch)"
+            class="flex justify-end pt-0.5"
+          >
+            <Button
+              variant="primary"
+              size="sm"
+              class="w-full sm:w-auto"
+              :disabled="preparingZip[batch.id]"
+              @click="handleDownloadZip(batch)"
+            >
+              <Loader2 v-if="preparingZip[batch.id]" class="h-3.5 w-3.5 animate-spin" />
+              <Download v-else class="h-3.5 w-3.5" />
+              {{ preparingZip[batch.id] ? 'Preparing ZIP...' : 'Download ZIP' }}
+            </Button>
+          </div>
+
           <!-- Per-track List -->
           <div v-if="isExpanded(batch)" class="space-y-2">
             <div v-if="batch.tracks.length > 10" class="flex flex-wrap items-center gap-1.5">
@@ -422,7 +522,7 @@ async function openFolder(path: string) {
                 :class="[
                   'rounded-md px-2.5 py-1 text-[11px] font-medium capitalize cursor-pointer transition-colors',
                   getBatchFilter(batch.id) === tab
-                    ? 'bg-[var(--primary)] text-white'
+                    ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
                     : 'bg-[var(--muted)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
                 ]"
                 @click="setBatchFilter(batch.id, tab)"

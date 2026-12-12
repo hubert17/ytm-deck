@@ -1,11 +1,13 @@
 use tauri::WebviewWindow;
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerticalWindowState {
     pub y: i32,
     pub inner_height: u32,
 }
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerticalToggleResult {
     pub next_y: i32,
@@ -13,10 +15,12 @@ pub struct VerticalToggleResult {
     pub saved_restore: Option<VerticalWindowState>,
 }
 
+#[cfg(any(target_os = "windows", test))]
 const VERTICAL_MATCH_TOLERANCE_PX: i32 = 8;
 
 /// Compute the next vertical position/height for a vertical-only maximize toggle,
 /// keeping the window's horizontal X coordinate and width unchanged.
+#[cfg(any(target_os = "windows", test))]
 pub fn compute_vertical_maximize_toggle(
     outer_y: i32,
     outer_height: u32,

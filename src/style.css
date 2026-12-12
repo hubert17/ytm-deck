@@ -15,6 +15,10 @@
   --primary: #e11d48;
   --primary-hover: #be123c;
   --primary-foreground: #ffffff;
+  --ring: rgba(244, 63, 94, 0.5);
+  --accent-bg: rgba(244, 63, 94, 0.15);
+  --accent-fg: #e11d48;
+  --accent-border: rgba(244, 63, 94, 0.3);
 }
 
 .dark {
@@ -29,6 +33,38 @@
   --primary: #f43f5e;
   --primary-hover: #e11d48;
   --primary-foreground: #ffffff;
+  --ring: rgba(244, 63, 94, 0.5);
+  --accent-bg: rgba(244, 63, 94, 0.15);
+  --accent-fg: #fb7185;
+  --accent-border: rgba(244, 63, 94, 0.3);
+}
+
+html.client-poordooytify {
+  --primary: #16a34a;
+  --primary-hover: #15803d;
+  --primary-foreground: #ffffff;
+  --ring: rgba(34, 197, 126, 0.5);
+  --accent-bg: rgba(34, 197, 126, 0.15);
+  --accent-fg: #15803d;
+  --accent-border: rgba(34, 197, 126, 0.3);
+}
+
+html.dark.client-poordooytify {
+  --background: #0c0f0d;
+  --foreground: #f1f5f3;
+  --card: #141916;
+  --card-foreground: #f1f5f3;
+  --muted: #1b211d;
+  --muted-foreground: #94a39b;
+  --border: #26302a;
+  --input: #2f3a33;
+  --primary: #22c57e;
+  --primary-hover: #16a34a;
+  --primary-foreground: #052e16;
+  --ring: rgba(34, 197, 126, 0.5);
+  --accent-bg: rgba(34, 197, 126, 0.15);
+  --accent-fg: #4ade80;
+  --accent-border: rgba(34, 197, 126, 0.3);
 }
 
 @layer base {

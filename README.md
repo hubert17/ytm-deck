@@ -68,6 +68,25 @@ ytm-deck/
 
 ---
 
+## Poordooytify Plugin Mode
+
+You can embed the hosted Web UI inside **Poordooytify** (or any Navidrome companion client) as a white-labeled playlist builder:
+
+```text
+https://ytm-deck.example.com/?client=poordooytify&username=<user>&theme=dark
+```
+
+- **Query parameters:**
+  - `client=poordooytify`: Hides YTM-Deck / YouTube Music UI, removes the mobile bottom nav bar in favor of a compact `Create | Queue | Drafts` top bar, applies Poordooytify green (`#22C57E`), and scopes Drafts + Sync Queue items per `username`.
+  - `username=<user>`: Automatically suffixes generated folders, `.m3u8` filenames, and `#PLAYLIST:` headers as `Playlist Name (@<user>)`.
+  - `theme=dark|light`: Locks the theme to match the host app (hiding the theme toggle).
+  - `accent=<hex>` *(optional)*: Overrides the primary accent color (e.g. `22C57E`).
+  - `token=<pluginToken>` *(optional)*: Auto-exchanges the optional **Plugin Access Token** (configured in Desktop **Web Host**) for an `HttpOnly` session cookie and strips `token` from the URL.
+- **Navidrome Quick Scan:** Configure your Navidrome Server URL, admin username, and password inside Desktop **Settings** (stored locally in `0600` `.secrets.json`). After each completed playlist sync, YTM-Deck automatically triggers `/rest/startScan?fullScan=false`.
+- **Navidrome Server Config:** Ensure `ND_AUTOIMPORTPLAYLISTS=true` and `ND_DEFAULTPLAYLISTPUBLICVISIBILITY=true` are enabled on Navidrome so non-admin users can see auto-imported `.m3u8` playlists.
+
+---
+
 ## Development & Build
 
 ### Prerequisites

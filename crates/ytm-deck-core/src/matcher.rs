@@ -271,6 +271,9 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
                     video_id: raw_cand.video_id.clone(),
                     title: raw_cand.title.clone(),
                     artists: raw_cand.artists.clone(),
+                    album: raw_cand.album.clone(),
+                    duration_sec: raw_cand.duration_sec,
+                    thumbnail_url: raw_cand.thumbnail_url.clone(),
                     music_video_type: raw_cand.music_video_type,
                     reason: reason.human_message(),
                 });
@@ -293,6 +296,9 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
                     video_id: raw_cand.video_id.clone(),
                     title: raw_cand.title.clone(),
                     artists: raw_cand.artists.clone(),
+                    album: raw_cand.album.clone(),
+                    duration_sec: raw_cand.duration_sec,
+                    thumbnail_url: raw_cand.thumbnail_url.clone(),
                     music_video_type: raw_cand.music_video_type,
                     reason: reason.human_message(),
                 });
@@ -313,6 +319,9 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
                     video_id: raw_cand.video_id.clone(),
                     title: raw_cand.title.clone(),
                     artists: raw_cand.artists.clone(),
+                    album: raw_cand.album.clone(),
+                    duration_sec: raw_cand.duration_sec,
+                    thumbnail_url: raw_cand.thumbnail_url.clone(),
                     music_video_type: raw_cand.music_video_type,
                     reason: format!(
                         "Low match (artist {:.0}%, title {:.0}%)",

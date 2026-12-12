@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { Check, Copy, Download, FolderOpen, KeyRound, Loader2, LogOut, RefreshCw, Trash2, Wrench, X } from '@lucide/vue';
+import { Check, Copy, Download, FolderOpen, KeyRound, Loader2, LogOut, RefreshCw, Server, Trash2, Wrench, X } from '@lucide/vue';
 import Dialog from '@/components/ui/Dialog.vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
@@ -12,6 +12,7 @@ import {
   isDesktopHostRef,
   pickCookiesFile,
   pickDownloadFolder,
+  triggerNavidromeScan,
   type ToolBinaryStatus,
 } from '@/services/platform.ts';
 import { copyTextToClipboard } from '@/utils/clipboard.ts';
@@ -39,6 +40,11 @@ const useMatchCache = ref(true);
 const downloadBaseDir = ref('');
 const downloadConcurrency = ref(4);
 const downloadCookiesPath = ref('');
+const navidromeUrl = ref('');
+const navidromeUsername = ref('');
+const navidromePasswordInput = ref('');
+const testingNavidromeScan = ref(false);
+const navidromeScanFeedback = ref<{ tone: 'success' | 'error'; text: string } | null>(null);
 const { active: savedToast, trigger: triggerSavedToast } = useTransientFlag(1800);
 const { active: folderSavedToast, trigger: triggerFolderSaved } = useTransientFlag(1800);
 const { activeKey: copiedUri, trigger: triggerCopiedUri } = useTransientKey(1500);
@@ -51,6 +57,8 @@ watch(
     downloadBaseDir.value = view.settings.downloadBaseDir ?? '';
     downloadConcurrency.value = view.settings.downloadConcurrency ?? 4;
     downloadCookiesPath.value = view.settings.downloadCookiesPath ?? '';
+    navidromeUrl.value = view.settings.navidromeUrl ?? '';
+    navidromeUsername.value = view.settings.navidromeUsername ?? '';
   },
   { immediate: true }
 );
@@ -66,6 +74,10 @@ watch(
       downloadBaseDir.value = authStore.settingsView.settings.downloadBaseDir ?? '';
       downloadConcurrency.value = authStore.settingsView.settings.downloadConcurrency ?? 4;
       downloadCookiesPath.value = authStore.settingsView.settings.downloadCookiesPath ?? '';
+      navidromeUrl.value = authStore.settingsView.settings.navidromeUrl ?? '';
+      navidromeUsername.value = authStore.settingsView.settings.navidromeUsername ?? '';
+      navidromePasswordInput.value = '';
+      navidromeScanFeedback.value = null;
       void downloadStore.refreshToolsStatus();
     } else if (!isOpen) {
       authStore.cancelConnectPoll();
@@ -150,7 +162,7 @@ async function copyText(val: string) {
   }
 }
 
-async function handleSaveSettings() {
+async function handleSaveSettings(clearNavidromePassword = false) {
   const current = authStore.settingsView?.settings;
   await authStore.saveSettings({
     settings: {
@@ -162,14 +174,41 @@ async function handleSaveSettings() {
       downloadBaseDir: downloadBaseDir.value.trim() || null,
       downloadConcurrency: Math.min(8, Math.max(1, Number(downloadConcurrency.value) || 4)),
       downloadCookiesPath: downloadCookiesPath.value.trim() || null,
+      navidromeUrl: navidromeUrl.value.trim() || null,
+      navidromeUsername: navidromeUsername.value.trim() || null,
     },
     googleClientId: clientIdInput.value.trim() || undefined,
     googleClientSecret: clientSecretInput.value.trim() || undefined,
+    navidromePassword: navidromePasswordInput.value.trim() || undefined,
+    clearNavidromePassword,
   });
   clientIdInput.value = '';
   clientSecretInput.value = '';
+  navidromePasswordInput.value = '';
   await playlistStore.refreshQuota();
   triggerSavedToast();
+}
+
+async function handleClearNavidromePassword() {
+  navidromeScanFeedback.value = null;
+  await handleSaveSettings(true);
+}
+
+async function handleTestNavidromeScan() {
+  navidromeScanFeedback.value = null;
+  testingNavidromeScan.value = true;
+  try {
+    await handleSaveSettings(false);
+    const msg = await triggerNavidromeScan();
+    navidromeScanFeedback.value = { tone: 'success', text: msg };
+  } catch (e) {
+    navidromeScanFeedback.value = {
+      tone: 'error',
+      text: e instanceof Error ? e.message : String(e),
+    };
+  } finally {
+    testingNavidromeScan.value = false;
+  }
 }
 </script>
 
@@ -180,7 +219,7 @@ async function handleSaveSettings() {
       <div class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 font-semibold">
-            <KeyRound class="h-4 w-4 text-rose-500" />
+            <KeyRound class="h-4 w-4 text-[var(--primary)]" />
             YouTube Data API v3 Connection
           </div>
           <Badge v-if="authStore.status.needsReconnect" tone="warning">
@@ -206,7 +245,7 @@ async function handleSaveSettings() {
             <button
               type="button"
               :aria-label="`Copy redirect URI ${uri}`"
-              class="shrink-0 rounded p-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/50 cursor-pointer"
+              class="shrink-0 rounded p-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] cursor-pointer"
               @click="copyText(uri)"
             >
               <Check v-if="copiedUri === uri" class="h-3.5 w-3.5 text-emerald-500" />
@@ -227,7 +266,7 @@ async function handleSaveSettings() {
               v-model="clientIdInput"
               type="text"
               placeholder="Paste to set or replace Client ID"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             />
           </div>
           <div class="space-y-1">
@@ -241,7 +280,7 @@ async function handleSaveSettings() {
               v-model="clientSecretInput"
               type="password"
               placeholder="Paste to set or replace Client Secret"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             />
           </div>
         </div>
@@ -305,12 +344,12 @@ async function handleSaveSettings() {
         </div>
 
         <label class="flex items-center gap-2 text-xs cursor-pointer">
-          <input v-model="verifyByDefault" type="checkbox" class="h-4 w-4 accent-rose-600" />
+          <input v-model="verifyByDefault" type="checkbox" class="h-4 w-4 accent-[var(--primary)]" />
           <span>Verify matched ATV tracks via Data API (<code>"Auto-generated by YouTube"</code>)</span>
         </label>
 
         <label class="flex items-center gap-2 text-xs cursor-pointer">
-          <input v-model="useMatchCache" type="checkbox" class="h-4 w-4 accent-rose-600" />
+          <input v-model="useMatchCache" type="checkbox" class="h-4 w-4 accent-[var(--primary)]" />
           <span>Cache verified InnerTube ATV matches locally</span>
         </label>
 
@@ -322,7 +361,7 @@ async function handleSaveSettings() {
               type="number"
               min="1000"
               step="500"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             />
           </div>
           <div class="space-y-1">
@@ -332,7 +371,7 @@ async function handleSaveSettings() {
               type="number"
               min="1"
               max="90"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             />
           </div>
         </div>
@@ -352,7 +391,7 @@ async function handleSaveSettings() {
             }}
           </Button>
 
-          <Button size="sm" :disabled="authStore.loading" @click="handleSaveSettings">
+          <Button size="sm" :disabled="authStore.loading" @click="handleSaveSettings(false)">
             {{ savedToast ? 'Saved!' : 'Save Settings' }}
           </Button>
         </div>
@@ -362,7 +401,7 @@ async function handleSaveSettings() {
       <div class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/30 p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 font-semibold">
-            <Wrench class="h-4 w-4 text-rose-500" />
+            <Wrench class="h-4 w-4 text-[var(--primary)]" />
             Poordooytify Library &amp; Sync Tools
           </div>
           <div class="flex items-center gap-2">
@@ -390,7 +429,7 @@ async function handleSaveSettings() {
                 v-model="downloadBaseDir"
                 type="text"
                 :placeholder="authStore.settingsView?.defaultDownloadBaseDir || 'Music/ytm-deck'"
-                class="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+                class="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
                 @blur="persistDownloadBaseDir(downloadBaseDir)"
                 @keydown.enter.prevent="persistDownloadBaseDir(downloadBaseDir)"
               />
@@ -421,7 +460,7 @@ async function handleSaveSettings() {
             <label class="text-xs text-[var(--muted-foreground)]">Concurrent Downloads</label>
             <select
               v-model.number="downloadConcurrency"
-              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
               @change="handleConcurrencyChange"
             >
               <option :value="1">1 (Sequential)</option>
@@ -444,7 +483,7 @@ async function handleSaveSettings() {
               v-model="downloadCookiesPath"
               type="text"
               placeholder="Optional — only needed for age-restricted or Premium tracks"
-              class="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+              class="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
               @blur="persistCookiesPath(downloadCookiesPath)"
               @keydown.enter.prevent="persistCookiesPath(downloadCookiesPath)"
             />
@@ -465,6 +504,93 @@ async function handleSaveSettings() {
           </div>
           <div v-else class="text-xs text-[var(--muted-foreground)]">
             {{ authStore.settingsView?.hasCookiesFile ? 'Configured on desktop host.' : 'Not configured on desktop host.' }}
+          </div>
+        </div>
+
+        <!-- Navidrome Quick Scan (Desktop Host) -->
+        <div v-if="isDesktopHostRef" class="rounded-lg border border-[var(--border)] bg-[var(--background)] p-3 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 text-xs font-semibold">
+              <Server class="h-3.5 w-3.5 text-[var(--primary)]" />
+              Navidrome Quick Scan
+            </div>
+            <Badge :tone="authStore.settingsView?.navidromeConfigured ? 'success' : 'neutral'">
+              {{ authStore.settingsView?.navidromeConfigured ? 'Configured' : 'Not Configured' }}
+            </Badge>
+          </div>
+          <p class="text-[11px] text-[var(--muted-foreground)] leading-relaxed">
+            Automatically triggers <code class="font-mono">/rest/startScan?fullScan=false</code> when a playlist sync finishes. Credentials stay on the desktop host only.
+          </p>
+          <div class="grid gap-2.5 sm:grid-cols-3">
+            <div class="sm:col-span-3 space-y-1">
+              <label class="text-xs text-[var(--muted-foreground)]">Navidrome Server URL</label>
+              <input
+                v-model="navidromeUrl"
+                type="url"
+                placeholder="https://music.example.com"
+                class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              />
+            </div>
+            <div class="space-y-1">
+              <label class="text-xs text-[var(--muted-foreground)]">Admin Username</label>
+              <input
+                v-model="navidromeUsername"
+                type="text"
+                placeholder="admin"
+                class="w-full rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              />
+            </div>
+            <div class="sm:col-span-2 space-y-1">
+              <label class="text-xs text-[var(--muted-foreground)]">
+                Password
+                <span v-if="authStore.settingsView?.hasNavidromePassword" class="text-emerald-600 dark:text-emerald-400">
+                  (Saved)
+                </span>
+              </label>
+              <div class="flex items-center gap-1.5">
+                <input
+                  v-model="navidromePasswordInput"
+                  type="password"
+                  placeholder="Enter to set or replace password"
+                  class="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                />
+                <Button
+                  v-if="authStore.settingsView?.hasNavidromePassword"
+                  variant="ghost"
+                  size="sm"
+                  :disabled="authStore.loading"
+                  @click="handleClearNavidromePassword"
+                >
+                  Clear
+                </Button>
+              </div>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              :disabled="testingNavidromeScan || authStore.loading"
+              @click="handleTestNavidromeScan"
+            >
+              <Loader2 v-if="testingNavidromeScan" class="h-3.5 w-3.5 animate-spin" />
+              <RefreshCw v-else class="h-3.5 w-3.5" />
+              {{ testingNavidromeScan ? 'Scanning...' : 'Save & Test Quick Scan' }}
+            </Button>
+            <Button size="sm" :disabled="authStore.loading" @click="handleSaveSettings(false)">
+              {{ savedToast ? 'Saved!' : 'Save Navidrome Settings' }}
+            </Button>
+          </div>
+          <div
+            v-if="navidromeScanFeedback"
+            :class="[
+              'rounded-lg border px-3 py-2 text-xs',
+              navidromeScanFeedback.tone === 'error'
+                ? 'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400'
+                : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+            ]"
+          >
+            {{ navidromeScanFeedback.text }}
           </div>
         </div>
 

@@ -17,6 +17,7 @@ export interface AiPromptContext {
   appendPlaylistItemCount: number;
   rawLines: string;
   includeContext?: boolean;
+  brand?: 'ytm-deck' | 'poordooytify';
 }
 
 export interface AiPromptContextSummary {
@@ -87,9 +88,11 @@ export function summarizeAiPromptContext(ctx: AiPromptContext): AiPromptContextS
   };
 }
 
-const BASE_AI_PLAYLIST_PROMPT = `Act as an expert FM-radio music curator creating a playlist for **YTM-Deck**.
+function buildBasePrompt(brand: 'ytm-deck' | 'poordooytify'): string {
+  if (brand === 'poordooytify') {
+    return `Act as an expert FM-radio music curator creating a playlist for **Poordooytify**.
 
-**About YTM-Deck:** YTM-Deck is a YouTube Music playlist generator and importer. I paste your final list (one \`Artist - Title\` per line) into it, and it resolves each line to official YouTube Music studio Art Tracks (rejecting music videos, live recordings, covers, remixes, and acoustic versions unless explicitly written in the line) before publishing the playlist.
+**About Poordooytify:** Poordooytify is my personal music streaming library. I paste your final list (one \`Artist - Title\` per line) into it, and it resolves each line to official studio master recordings (rejecting music videos, live recordings, covers, remixes, and acoustic versions unless explicitly written in the line) before adding the playlist to my library.
 
 First plan the curation strategy, refine it with me via a quick "grill-me" Q&A, and then output a clean, copy-pasteable \`Artist - Title\` song list sequenced like an FM radio broadcast.
 
@@ -98,7 +101,7 @@ First plan the curation strategy, refine it with me via a quick "grill-me" Q&A, 
 Analyze my request and identify what is already specified versus what needs clarification:
 - **Core vibe:** genre, mood, tempo, vocal type, similar artists, or thematic association.
 - **Song count:** exact number of tracks requested (default to 30 or 50 if unspecified, and confirm).
-- **Artist repeat policy:** whether artists can repeat, and if so, the max cap per artist (e.g., 1 per artist, max 2–3, or unlimited for major icons).
+- **Artist repeat policy (soft max 3):** Aim to limit any single artist to **at most 3 songs** by default to keep variety high. Treat 3 as a soft cap—if an artist has additional tracks that were super popular hits or are an undeniable fit for the playlist's core vibe, consider including them (still spaced well apart with no back-to-back repeats) unless I ask for a stricter cap.
 - **Era / Year peak rule:** whenever a year or decade is given, target songs that became popular or reached their chart/radio peak during that period, not strictly their original album release year.
 - **Popularity hierarchy:** prioritize undeniable FM radio staples and heavy-rotation classics first. Songs that were popular outside mainstream radio (streaming hits, album deep cuts, niche favorites) are strictly secondary and used only after radio staples are exhausted or if I ask for them.
 - **No back-to-back same or similar artists:** never place consecutive tracks by the same artist, closely related acts (e.g., solo projects and their main band), or sonically similar artists. Maintain clear separation between repeat artists and similar-sounding acts across the sequence.
@@ -110,6 +113,55 @@ Before generating the list, share a concise summary of your curation plan (what 
 Then grill me with 2 to 4 short, high-impact questions or option sets to dial in the playlist:
 - **Interactive radio buttons when supported:** If your chat interface supports native interactive radio-button / multiple-choice option widgets (for example, ChatGPT's interactive selector card), present the questions using those native radio buttons with your recommended default pre-selected for each question. Otherwise, fall back cleanly to numbered/lettered quick-pick text options so I can reply fast (for example, \`1A, 2B, 3C\`)—do NOT output raw HTML, JavaScript, or Canvas/artifact code to fake a widget.
 - Surface smart trade-offs you noticed (for example, strict single-year peak vs. adjacent-year spillover, US/UK FM vs. regional FM staples, pure solo artists vs. bands, soft ballads vs. power ballads).
+- **Personalize your examples naturally:** When suggesting examples or trade-offs, draw subtly on my chat history or personalization (for example, if you know I enjoy folk rock or country, naturally include that in relevant examples) without awkwardly announcing it. Fall back gracefully to broad, well-known examples if you have no prior taste context.
+- **Escape hatch / Next step:** At the end of every grill-me turn, ALWAYS include a final **"Next step"** group (or final text option) with these choices:
+  - **"Generate the songlist now with these choices"** (pre-selected default in radio widgets)
+  - **"Generate the songlist now (go with your current plan as-is)"**
+  - **"Ask one more quick refinement round"**
+- If there is still a major ambiguity after I answer (or if I pick another refinement round), do at most one brief follow-up round (again ending with the same Next step / generate-now options). Otherwise, move straight to Step 3.
+- If I explicitly ask to skip planning or pick either generate-now option, immediately proceed to Step 3.
+
+## Step 3: Generate the Poordooytify Song List
+
+Once confirmed, output the exact requested number of tracks inside a single plain-text fenced code block (\`\`\`text) formatted strictly as one song per line:
+
+\`\`\`text
+Artist - Title
+\`\`\`
+
+Follow these formatting and matching rules strictly so Poordooytify resolves studio masters cleanly:
+- **Strict line format:** Use \`Artist - Title\` with a single spaced hyphen (\` - \`). Do NOT include track numbers, bullet points, release years, album names, commentary, or blank lines inside the code block.
+- **Studio masters by default:** Use clean canonical artist and song titles. Do NOT add tags like \`(Live)\`, \`(Acoustic)\`, \`(Remix)\`, \`(Cover)\`, \`(Karaoke)\`, \`(Remastered)\`, or \`(Official Video)\` unless I specifically requested that non-studio version (Poordooytify targets official studio master recordings and treats modifier words as explicit overrides).
+- **Clean artist naming:** Put the primary artist on the left of \` - \`; avoid extra \`feat.\` clutter unless needed to distinguish the track.
+- **Radio sequencing & zero duplicates:** Sequence the tracks like a real FM broadcast with smooth energy and tempo flow while obeying the artist repeat cap and no-back-to-back rule. Never duplicate tracks. If I ask to add more songs later (e.g., "add 50 more"), output only brand-new tracks that do not duplicate anything already listed above.`;
+  }
+  return BASE_AI_PLAYLIST_PROMPT;
+}
+
+const BASE_AI_PLAYLIST_PROMPT = `Act as an expert FM-radio music curator creating a playlist for **YTM-Deck**.
+
+**About YTM-Deck:** YTM-Deck is a YouTube Music playlist generator and importer. I paste your final list (one \`Artist - Title\` per line) into it, and it resolves each line to official YouTube Music studio Art Tracks (rejecting music videos, live recordings, covers, remixes, and acoustic versions unless explicitly written in the line) before publishing the playlist.
+
+First plan the curation strategy, refine it with me via a quick "grill-me" Q&A, and then output a clean, copy-pasteable \`Artist - Title\` song list sequenced like an FM radio broadcast.
+
+## Step 1: Intake and Plan
+
+Analyze my request and identify what is already specified versus what needs clarification:
+- **Core vibe:** genre, mood, tempo, vocal type, similar artists, or thematic association.
+- **Song count:** exact number of tracks requested (default to 30 or 50 if unspecified, and confirm).
+- **Artist repeat policy (soft max 3):** Aim to limit any single artist to **at most 3 songs** by default to keep variety high. Treat 3 as a soft cap—if an artist has additional tracks that were super popular hits or are an undeniable fit for the playlist's core vibe, consider including them (still spaced well apart with no back-to-back repeats) unless I ask for a stricter cap.
+- **Era / Year peak rule:** whenever a year or decade is given, target songs that became popular or reached their chart/radio peak during that period, not strictly their original album release year.
+- **Popularity hierarchy:** prioritize undeniable FM radio staples and heavy-rotation classics first. Songs that were popular outside mainstream radio (streaming hits, album deep cuts, niche favorites) are strictly secondary and used only after radio staples are exhausted or if I ask for them.
+- **No back-to-back same or similar artists:** never place consecutive tracks by the same artist, closely related acts (e.g., solo projects and their main band), or sonically similar artists. Maintain clear separation between repeat artists and similar-sounding acts across the sequence.
+
+## Step 2: Grill-Me Refinement Loop
+
+Before generating the list, share a concise summary of your curation plan (what you are aiming for, plus your assumptions on era peak, tempo, region/market flavor, and artist repeat cap).
+
+Then grill me with 2 to 4 short, high-impact questions or option sets to dial in the playlist:
+- **Interactive radio buttons when supported:** If your chat interface supports native interactive radio-button / multiple-choice option widgets (for example, ChatGPT's interactive selector card), present the questions using those native radio buttons with your recommended default pre-selected for each question. Otherwise, fall back cleanly to numbered/lettered quick-pick text options so I can reply fast (for example, \`1A, 2B, 3C\`)—do NOT output raw HTML, JavaScript, or Canvas/artifact code to fake a widget.
+- Surface smart trade-offs you noticed (for example, strict single-year peak vs. adjacent-year spillover, US/UK FM vs. regional FM staples, pure solo artists vs. bands, soft ballads vs. power ballads).
+- **Personalize your examples naturally:** When suggesting examples or trade-offs, draw subtly on my chat history or personalization (for example, if you know I enjoy folk rock or country, naturally include that in relevant examples) without awkwardly announcing it. Fall back gracefully to broad, well-known examples if you have no prior taste context.
 - **Escape hatch / Next step:** At the end of every grill-me turn, ALWAYS include a final **"Next step"** group (or final text option) with these choices:
   - **"Generate the songlist now with these choices"** (pre-selected default in radio widgets)
   - **"Generate the songlist now (go with your current plan as-is)"**
@@ -136,20 +188,28 @@ Follow these formatting and matching rules strictly so YTM-Deck resolves studio 
  * and/or Description when those fields are not already filled in YTM-Deck.
  */
 function buildMetadataSuggestionBullet(ctx: AiPromptContext): string | null {
+  const brand = ctx.brand ?? 'ytm-deck';
   const include = ctx.includeContext !== false;
   if (include && ctx.mode === 'append') {
     return null;
   }
 
   const hasTitle = include && ctx.mode === 'new' && ctx.playlistName.trim().length > 0;
+  if (brand === 'poordooytify') {
+    if (!hasTitle) {
+      return '- **Playlist title only (no description):** Right above (outside) the song-list code block, also suggest a catchy **Playlist Title** (32 characters max so it fits cleanly on mobile) in its own separate plain-text fenced code block (```text) with only the raw title inside so I can copy-paste it directly into Poordooytify. Do NOT output a playlist description.';
+    }
+    return '- **No playlist description:** Do NOT output a playlist description—only output the song-list code block.';
+  }
+
   const hasDescription =
     include && ctx.mode === 'new' && ctx.playlistDescription.trim().length > 0;
 
   if (!hasTitle && !hasDescription) {
-    return '- **Playlist title & description:** Right above (outside) the song-list code block, also suggest a catchy **Playlist Title** and a short **Playlist Description** (1–2 sentences), each in its own separate plain-text fenced code block (```text) with only the raw text inside so I can copy-paste them directly into YTM-Deck.';
+    return '- **Playlist title & description:** Right above (outside) the song-list code block, also suggest a catchy **Playlist Title** (32 characters max) and a short **Playlist Description** (1–2 sentences), each in its own separate plain-text fenced code block (```text) with only the raw text inside so I can copy-paste them directly into YTM-Deck.';
   }
   if (!hasTitle) {
-    return '- **Playlist title:** Right above (outside) the song-list code block, also suggest a catchy **Playlist Title** in its own separate plain-text fenced code block (```text) with only the raw title inside so I can copy-paste it directly into YTM-Deck.';
+    return '- **Playlist title:** Right above (outside) the song-list code block, also suggest a catchy **Playlist Title** (32 characters max) in its own separate plain-text fenced code block (```text) with only the raw title inside so I can copy-paste it directly into YTM-Deck.';
   }
   if (!hasDescription) {
     return '- **Playlist description:** Right above (outside) the song-list code block, also suggest a short **Playlist Description** (1–2 sentences) in its own separate plain-text fenced code block (```text) with only the raw description inside so I can copy-paste it directly into YTM-Deck.';
@@ -162,19 +222,22 @@ function buildMetadataSuggestionBullet(ctx: AiPromptContext): string | null {
  * current Generator form context (playlist metadata + existing editor tracks).
  */
 export function buildAiPlaylistPrompt(ctx: AiPromptContext): string {
+  const brand = ctx.brand ?? 'ytm-deck';
+  const brandLabel = brand === 'poordooytify' ? 'Poordooytify' : 'YTM-Deck';
   const include = ctx.includeContext !== false;
   const summary = summarizeAiPromptContext(ctx);
   const metadataBullet = buildMetadataSuggestionBullet(ctx);
+  const promptCore = buildBasePrompt(brand);
   const basePrompt = metadataBullet
-    ? `${BASE_AI_PLAYLIST_PROMPT}\n${metadataBullet}`
-    : BASE_AI_PLAYLIST_PROMPT;
+    ? `${promptCore}\n${metadataBullet}`
+    : promptCore;
 
   if (!include || !summary.hasContext) {
     return `${basePrompt}
 
 ## Start Here
 
-Reply briefly confirming you're ready, and ask me what playlist vibe, era/year, mood, genre, or seed artists I want (plus how many songs) so you can start Step 1 and Step 2.`;
+Reply briefly confirming you're ready, and ask me what playlist vibe, era/year, mood, genre, or seed artists I want (plus how many songs) so you can start Step 1 and Step 2. Offer 3–4 quick starter examples to spark ideas: if my chat history or personalization shows genres or eras I enjoy (for example, folk rock or country), tailor 2–3 of those starter examples to my tastes alongside 1–2 broad/fresh ideas—otherwise offer a varied mix of popular vibes.`;
   }
 
   const contextLines: string[] = [];
@@ -184,7 +247,7 @@ Reply briefly confirming you're ready, and ask me what playlist vibe, era/year, 
     if (name) {
       contextLines.push(`- **Target:** New playlist titled "${name}"`);
     }
-    if (desc) {
+    if (desc && brand !== 'poordooytify') {
       contextLines.push(`- **Description / notes:** ${desc}`);
     }
   } else {
@@ -192,7 +255,7 @@ Reply briefly confirming you're ready, and ask me what playlist vibe, era/year, 
     if (target) {
       const countSuffix =
         ctx.appendPlaylistItemCount > 0
-          ? ` (${ctx.appendPlaylistItemCount} existing tracks on YouTube)`
+          ? ` (${ctx.appendPlaylistItemCount} existing tracks${brand === 'poordooytify' ? '' : ' on YouTube'})`
           : '';
       contextLines.push(`- **Target:** Appending to existing playlist "${target}"${countSuffix}`);
     }
@@ -209,7 +272,7 @@ Reply briefly confirming you're ready, and ask me what playlist vibe, era/year, 
 
   return `${basePrompt}
 
-## Current Playlist Context (from YTM-Deck)
+## Current Playlist Context (from ${brandLabel})
 
 ${contextLines.join('\n')}${tracksBlock}
 

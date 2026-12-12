@@ -2,7 +2,8 @@ import { ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { probeHealth, webTransport } from './webBackend.ts';
+import { initialPluginToken } from '@/utils/clientContext.ts';
+import { loginWithPluginToken, probeHealth, webTransport } from './webBackend.ts';
 
 export type PlatformMode = 'desktop' | 'web' | 'static-preview';
 export type PlaylistPrivacy = 'public' | 'unlisted' | 'private';
@@ -40,6 +41,9 @@ export interface RejectedCandidatePreview {
   videoId: string;
   title: string;
   artists: string[];
+  album?: string | null;
+  durationSec?: number | null;
+  thumbnailUrl?: string | null;
   musicVideoType: string;
   reason: string;
 }
@@ -176,6 +180,7 @@ export interface DraftPlaylist {
   appendPlaylistTitle: string | null;
   rawLines: string;
   updatedAt: string;
+  ownerUsername?: string | null;
 }
 
 export interface PendingResumeTrack {
@@ -220,6 +225,8 @@ export interface AppSettings {
   downloadBaseDir?: string | null;
   downloadConcurrency?: number;
   downloadCookiesPath?: string | null;
+  navidromeUrl?: string | null;
+  navidromeUsername?: string | null;
 }
 
 export interface PublicSettingsView {
@@ -231,6 +238,9 @@ export interface PublicSettingsView {
   resolvedDownloadBaseDir: string;
   defaultDownloadBaseDir: string;
   hasCookiesFile: boolean;
+  hasNavidromePassword?: boolean;
+  navidromeConfigured?: boolean;
+  hasPluginAccessToken?: boolean;
 }
 
 export interface DownloadTrackInput {
@@ -242,10 +252,19 @@ export interface DownloadTrackInput {
   thumbnailUrl?: string | null;
 }
 
+export interface ExistingLibraryPlaylistCheck {
+  exists: boolean;
+  playlistName: string;
+  existingTrackCount: number;
+  suggestedNewName: string;
+}
+
 export interface StartDownloadRequest {
   playlistName: string;
   targetDirOverride?: string | null;
   appendMode?: boolean;
+  replaceExisting?: boolean;
+  ownerUsername?: string | null;
   tracks: DownloadTrackInput[];
 }
 
@@ -286,6 +305,10 @@ export interface DownloadBatchSnapshot {
   targetDir: string;
   m3u8Path: string | null;
   appendMode: boolean;
+  replaceExisting?: boolean;
+  ownerUsername?: string | null;
+  navidromeScanStatus?: string | null;
+  navidromeScanError?: string | null;
   status: DownloadBatchStatus;
   createdAt: string;
   finishedAt: string | null;
@@ -325,12 +348,15 @@ export interface SaveDraftInput {
   appendPlaylistId?: string | null;
   appendPlaylistTitle?: string | null;
   rawLines: string;
+  ownerUsername?: string | null;
 }
 
 export interface UpdateSettingsInput {
   settings?: AppSettings;
   googleClientId?: string;
   googleClientSecret?: string;
+  navidromePassword?: string;
+  clearNavidromePassword?: boolean;
 }
 
 export interface YtmDeckTransport {
@@ -360,6 +386,10 @@ export interface YtmDeckTransport {
   installDownloadTools(tool?: string | null): Promise<DownloadToolsStatus>;
   checkDownloadToolsUpdates(force: boolean): Promise<DownloadToolsStatus>;
   listDownloads(): Promise<DownloadBatchSnapshot[]>;
+  checkExistingLibraryPlaylist(
+    playlistName: string,
+    ownerUsername?: string | null
+  ): Promise<ExistingLibraryPlaylistCheck>;
   startDownloadBatch(req: StartDownloadRequest): Promise<DownloadBatchSnapshot>;
   startPlaylistDownload(
     playlistId: string,
@@ -389,6 +419,9 @@ export async function initPlatformRuntime(): Promise<PlatformMode> {
   }
   const health = await probeHealth();
   if (health.isYtmDeckWeb) {
+    if (initialPluginToken && health.authRequired && !health.authenticated) {
+      await loginWithPluginToken(initialPluginToken);
+    }
     platformModeRef.value = 'web';
     isDesktopHostRef.value = false;
     return 'web';
@@ -421,6 +454,23 @@ export async function pickCookiesFile(): Promise<string | null> {
 export async function revealDownloadFolder(path: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('reveal_download_folder_cmd', { path });
+}
+
+export async function triggerNavidromeScan(): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Navidrome scan test is only available in the desktop app.');
+  }
+  return invoke<string>('trigger_navidrome_scan_cmd');
+}
+
+export async function getPluginAccessToken(): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  return invoke<string>('get_plugin_access_token_cmd');
+}
+
+export async function setPluginAccessToken(token: string | null): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('set_plugin_access_token_cmd', { token });
 }
 
 async function runDesktopJob<T>(
@@ -504,6 +554,7 @@ const desktopTransport: YtmDeckTransport = {
       appendPlaylistId: input.appendPlaylistId ?? null,
       appendPlaylistTitle: input.appendPlaylistTitle ?? null,
       rawLines: input.rawLines,
+      ownerUsername: input.ownerUsername ?? null,
     }),
   deleteDraft: (id) => invoke<void>('delete_draft_cmd', { id }),
   listHistory: () => invoke<RunHistoryEntry[]>('list_history_cmd'),
@@ -515,6 +566,8 @@ const desktopTransport: YtmDeckTransport = {
       settings: input.settings ?? null,
       googleClientId: input.googleClientId ?? null,
       googleClientSecret: input.googleClientSecret ?? null,
+      navidromePassword: input.navidromePassword ?? null,
+      clearNavidromePassword: input.clearNavidromePassword ?? null,
     }),
   clearMatchCache: () => invoke<void>('clear_match_cache_cmd'),
   getDownloadToolsStatus: () => invoke<DownloadToolsStatus>('get_download_tools_status_cmd'),
@@ -523,6 +576,11 @@ const desktopTransport: YtmDeckTransport = {
   checkDownloadToolsUpdates: (force) =>
     invoke<DownloadToolsStatus>('check_download_tools_updates_cmd', { force }),
   listDownloads: () => invoke<DownloadBatchSnapshot[]>('list_downloads_cmd'),
+  checkExistingLibraryPlaylist: (playlistName, ownerUsername) =>
+    invoke<ExistingLibraryPlaylistCheck>('check_existing_library_playlist_cmd', {
+      playlistName,
+      ownerUsername: ownerUsername ?? null,
+    }),
   startDownloadBatch: (request) =>
     invoke<DownloadBatchSnapshot>('start_download_batch_cmd', { request }),
   startPlaylistDownload: (playlistId, playlistTitle, targetDirOverride) =>

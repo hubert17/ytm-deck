@@ -20,7 +20,7 @@ const toneClass = computed(() => {
     case 'danger':
       return 'bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30';
     case 'accent':
-      return 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30';
+      return 'bg-[var(--accent-bg)] text-[var(--accent-fg)] border-[var(--accent-border)]';
     default:
       return 'bg-[var(--muted)] text-[var(--muted-foreground)] border-[var(--border)]';
   }

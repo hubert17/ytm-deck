@@ -8,6 +8,7 @@ import {
   type DownloadToolsStatus,
   type StartDownloadRequest,
 } from '@/services/platform.ts';
+import { isPoordooytifyPlugin, notifyHostPlaylistSynced } from '@/utils/clientContext.ts';
 
 export const useDownloadStore = defineStore('downloads', () => {
   const batches = ref<DownloadBatchSnapshot[]>([]);
@@ -16,6 +17,7 @@ export const useDownloadStore = defineStore('downloads', () => {
   const checkingUpdates = ref(false);
   const startingPlaylistId = ref<string | null>(null);
   const actionError = ref<string | null>(null);
+  const recentCompletedBatch = ref<DownloadBatchSnapshot | null>(null);
 
   let initialized = false;
   let unsubDownloads: (() => void) | null = null;
@@ -31,12 +33,30 @@ export const useDownloadStore = defineStore('downloads', () => {
     batches.value.filter((b) => b.status !== 'preparingTools' && b.status !== 'running').length
   );
 
+  function dismissRecentCompleted() {
+    recentCompletedBatch.value = null;
+  }
+
   function upsertBatch(batch: DownloadBatchSnapshot) {
     const idx = batches.value.findIndex((b) => b.id === batch.id);
+    const prev = idx !== -1 ? batches.value[idx] : undefined;
     if (idx !== -1) {
       batches.value[idx] = batch;
     } else {
       batches.value.unshift(batch);
+    }
+    const isCompletedState =
+      batch.status === 'completed' || batch.status === 'completedWithErrors';
+    if (isPoordooytifyPlugin && isCompletedState) {
+      if (
+        prev &&
+        (prev.status === 'preparingTools' || prev.status === 'running')
+      ) {
+        recentCompletedBatch.value = batch;
+        notifyHostPlaylistSynced(batch);
+      } else if (recentCompletedBatch.value?.id === batch.id) {
+        recentCompletedBatch.value = batch;
+      }
     }
   }
 
@@ -142,6 +162,12 @@ export const useDownloadStore = defineStore('downloads', () => {
     actionError.value = null;
     try {
       batches.value = await getTransport().clearFinishedDownloads();
+      if (
+        recentCompletedBatch.value &&
+        !batches.value.some((b) => b.id === recentCompletedBatch.value?.id)
+      ) {
+        recentCompletedBatch.value = null;
+      }
     } catch (e) {
       actionError.value = e instanceof Error ? e.message : String(e);
     }
@@ -178,10 +204,12 @@ export const useDownloadStore = defineStore('downloads', () => {
     checkingUpdates,
     startingPlaylistId,
     actionError,
+    recentCompletedBatch,
     activeBatches,
     activeBatchCount,
     hasActiveDownloads,
     finishedBatchCount,
+    dismissRecentCompleted,
     init,
     refreshBatches,
     refreshToolsStatus,

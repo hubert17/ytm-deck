@@ -2,6 +2,7 @@ pub mod innertube;
 pub mod m3u;
 pub mod matcher;
 pub mod models;
+pub mod navidrome;
 pub mod parser;
 pub mod quota;
 pub mod storage;
@@ -716,6 +717,7 @@ pub fn build_new_draft(
     append_playlist_id: Option<String>,
     append_playlist_title: Option<String>,
     raw_lines: String,
+    owner_username: Option<String>,
 ) -> DraftPlaylist {
     DraftPlaylist {
         id: id.unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -726,6 +728,7 @@ pub fn build_new_draft(
         append_playlist_title,
         raw_lines,
         updated_at: Utc::now().to_rfc3339(),
+        owner_username: m3u::sanitize_owner_username(owner_username.as_deref()),
     }
 }
 

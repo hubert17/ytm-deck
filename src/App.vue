@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { CheckCircle2, X } from '@lucide/vue';
+import Button from '@/components/ui/Button.vue';
 import HeaderBar, { type ActiveTab } from '@/components/HeaderBar.vue';
 import GeneratorView from '@/components/GeneratorView.vue';
 import PlaylistsView from '@/components/PlaylistsView.vue';
@@ -22,6 +24,13 @@ import {
   resolveThemeColorMeta,
   type ThemePreference,
 } from '@/utils/theme.ts';
+import {
+  isPoordooytifyPlugin,
+  pluginAccent,
+  pluginTheme,
+  pluginUsername,
+  stripOwnerSuffix,
+} from '@/utils/clientContext.ts';
 
 const activeTab = ref<ActiveTab>('generator');
 const settingsOpen = ref(false);
@@ -31,6 +40,13 @@ const themePref = ref<ThemePreference>(
     typeof localStorage !== 'undefined' ? localStorage.getItem(THEME_STORAGE_KEY) : null
   )
 );
+
+const effectiveThemePref = computed<ThemePreference>(() => {
+  if (isPoordooytifyPlugin && pluginTheme.value) {
+    return pluginTheme.value;
+  }
+  return themePref.value;
+});
 
 const authStore = useAuthStore();
 const downloadStore = useDownloadStore();
@@ -54,18 +70,36 @@ function applyTheme(pref: ThemePreference) {
   document
     .querySelector('meta[name="color-scheme"]')
     ?.setAttribute('content', resolveColorSchemeMeta(pref));
+  const themeColor = isPoordooytifyPlugin
+    ? isDark
+      ? '#0c0f0d'
+      : pluginAccent || '#16a34a'
+    : resolveThemeColorMeta(isDark);
   document
     .querySelector('meta[name="theme-color"]')
-    ?.setAttribute('content', resolveThemeColorMeta(isDark));
+    ?.setAttribute('content', themeColor);
 }
 
 function cycleTheme() {
+  if (isPoordooytifyPlugin) return;
   const order: ThemePreference[] = ['system', 'dark', 'light'];
   const next = order[(order.indexOf(themePref.value) + 1) % order.length];
   themePref.value = next;
   localStorage.setItem(THEME_STORAGE_KEY, next);
   applyTheme(next);
 }
+
+watch(effectiveThemePref, (next) => {
+  if (typeof document !== 'undefined') {
+    applyTheme(next);
+  }
+});
+
+watch(activeTab, (tab) => {
+  if (isPoordooytifyPlugin && tab === 'playlists') {
+    activeTab.value = 'generator';
+  }
+});
 
 const dataInitialized = ref(false);
 
@@ -99,7 +133,7 @@ watch(showAuthGate, (locked) => {
 let mediaQuery: MediaQueryList | null = null;
 
 function handleSystemThemeChange() {
-  if (themePref.value === 'system') {
+  if (effectiveThemePref.value === 'system') {
     applyTheme('system');
   }
 }
@@ -129,7 +163,7 @@ function handleVisibilityChange() {
 }
 
 onMounted(async () => {
-  applyTheme(themePref.value);
+  applyTheme(effectiveThemePref.value);
   if (typeof window !== 'undefined') {
     window.addEventListener('contextmenu', handleDesktopContextMenu);
     if (window.matchMedia) {
@@ -162,19 +196,66 @@ onUnmounted(() => {
   <div v-else class="min-h-dvh bg-[var(--background)] text-[var(--foreground)] flex flex-col">
     <HeaderBar
       v-model:active-tab="activeTab"
-      :theme-pref="themePref"
-      @open-settings="settingsOpen = true"
-      @open-web-server="webServerOpen = true"
+      :theme-pref="effectiveThemePref"
+      @open-settings="if (isDesktopHostRef) settingsOpen = true;"
+      @open-web-server="if (isDesktopHostRef) webServerOpen = true;"
       @cycle-theme="cycleTheme"
     />
 
-    <main class="mx-auto w-full max-w-6xl flex-1 px-3 py-4 pb-24 sm:px-4 sm:py-6 md:pb-6">
+    <main
+      :class="[
+        'mx-auto w-full max-w-6xl flex-1 px-3 py-4 sm:px-4 sm:py-6',
+        isPoordooytifyPlugin ? 'pb-6' : 'pb-24 md:pb-6',
+      ]"
+    >
+      <div
+        v-if="isPoordooytifyPlugin && downloadStore.recentCompletedBatch"
+        class="mb-4 flex flex-col gap-2.5 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+      >
+        <div class="flex items-start gap-2.5 min-w-0">
+          <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+          <div class="space-y-0.5 min-w-0">
+            <div class="font-semibold text-emerald-700 dark:text-emerald-300">
+              {{
+                downloadStore.recentCompletedBatch.status === 'completed'
+                  ? 'Your music is ready in your playlist!'
+                  : `Playlist ready (${downloadStore.recentCompletedBatch.completedCount + downloadStore.recentCompletedBatch.skippedCount} of ${downloadStore.recentCompletedBatch.totalTracks} tracks added)`
+              }}
+            </div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed">
+              “{{ stripOwnerSuffix(downloadStore.recentCompletedBatch.playlistName, pluginUsername) }}” is now available in your Poordooytify Library playlists.
+              <template v-if="downloadStore.recentCompletedBatch.navidromeScanStatus === 'triggered'">
+                Library scan triggered automatically.
+              </template>
+            </p>
+          </div>
+        </div>
+        <div class="flex items-center justify-end gap-2 shrink-0">
+          <Button
+            v-if="activeTab !== 'downloads'"
+            variant="outline"
+            size="sm"
+            @click="activeTab = 'downloads'"
+          >
+            View Queue
+          </Button>
+          <button
+            type="button"
+            aria-label="Dismiss playlist ready message"
+            class="rounded p-1 text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
+            @click="downloadStore.dismissRecentCompleted()"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
       <GeneratorView
         v-if="activeTab === 'generator'"
         @navigate-downloads="activeTab = 'downloads'"
       />
       <PlaylistsView
-        v-else-if="activeTab === 'playlists'"
+        v-else-if="activeTab === 'playlists' && !isPoordooytifyPlugin"
         @navigate-generator="activeTab = 'generator'"
         @navigate-downloads="activeTab = 'downloads'"
       />
@@ -188,7 +269,7 @@ onUnmounted(() => {
       />
     </main>
 
-    <SettingsModal v-model:open="settingsOpen" />
-    <WebServerModal v-model:open="webServerOpen" />
+    <SettingsModal v-if="isDesktopHostRef" v-model:open="settingsOpen" />
+    <WebServerModal v-if="isDesktopHostRef" v-model:open="webServerOpen" />
   </div>
 </template>

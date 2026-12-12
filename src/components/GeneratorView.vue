@@ -1,15 +1,43 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { BookmarkPlus, Check, Eye, FolderOpen, Loader2, RefreshCw, RotateCcw, Search, Sparkles, WandSparkles, X } from '@lucide/vue';
+import {
+  AlertTriangle,
+  BookmarkPlus,
+  Check,
+  CheckCircle2,
+  ExternalLink,
+  Eye,
+  FolderOpen,
+  Loader2,
+  PlusSquare,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Trash2,
+  WandSparkles,
+  X,
+} from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
+import Dialog from '@/components/ui/Dialog.vue';
 import AiPromptModal from '@/components/AiPromptModal.vue';
 import ResolveReviewTable from '@/components/ResolveReviewTable.vue';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
-import { isDesktopHostRef, pickDownloadFolder } from '@/services/platform.ts';
-import { buildAiPlaylistPrompt } from '@/utils/aiPrompt.ts';
+import {
+  isDesktopHostRef,
+  openExternalUrl,
+  pickDownloadFolder,
+  platformModeRef,
+} from '@/services/platform.ts';
+import { AI_CHAT_TARGETS, buildAiPlaylistPrompt } from '@/utils/aiPrompt.ts';
+import {
+  isPoordooytifyPlugin,
+  pluginUsername,
+  stripOwnerSuffix,
+} from '@/utils/clientContext.ts';
 import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { joinPreviewPath, stripIllegalFilenameChars } from '@/utils/downloadPaths.ts';
 import { previewTracklist } from '@/utils/parserPreview.ts';
@@ -28,7 +56,22 @@ const { active: folderSavedFeedback, trigger: triggerFolderSaved } = useTransien
 const { active: aiPromptCopied, trigger: triggerAiPromptCopied } = useTransientFlag(1800);
 const { confirmingKey, requestOrConfirm } = useConfirmAction(3000);
 const aiPromptModalOpen = ref(false);
+const showAiCopiedGuide = ref(false);
 const libraryBaseDirInput = ref('');
+const PLAYLIST_NAME_MAX_RECOMMENDED = 32;
+const isPlaylistNameLong = computed(
+  () => gen.playlistName.length > PLAYLIST_NAME_MAX_RECOMMENDED
+);
+
+watch(
+  () => gen.mode,
+  (m) => {
+    if (isPoordooytifyPlugin && m !== 'new') {
+      gen.mode = 'new';
+    }
+  },
+  { immediate: true }
+);
 
 watch(
   () => authStore.settingsView?.settings.downloadBaseDir,
@@ -56,7 +99,55 @@ watch(
 );
 onBeforeUnmount(() => {
   if (debounceTimer !== null) clearTimeout(debounceTimer);
+  if (playlistCheckTimer !== null) clearTimeout(playlistCheckTimer);
 });
+
+let playlistCheckTimer: ReturnType<typeof setTimeout> | null = null;
+watch(
+  () => [gen.playlistName, gen.mode, platformModeRef.value] as const,
+  ([name, mode, plat]) => {
+    if (playlistCheckTimer !== null) {
+      clearTimeout(playlistCheckTimer);
+      playlistCheckTimer = null;
+    }
+    if (plat === 'static-preview' || mode === 'append' || !name.trim()) {
+      gen.existingPlaylistInfo = null;
+      return;
+    }
+    playlistCheckTimer = setTimeout(() => {
+      playlistCheckTimer = null;
+      void gen.checkExistingPlaylist();
+    }, 300);
+  },
+  { immediate: true }
+);
+
+async function handleConflictAppend() {
+  const batch = await gen.downloadResolvedNow({
+    appendModeOverride: true,
+    replaceExisting: false,
+  });
+  if (batch) emit('navigateDownloads');
+}
+
+async function handleConflictSaveNew() {
+  const suggested = gen.pendingConflictCheck?.suggestedNewName;
+  if (!suggested) return;
+  const batch = await gen.downloadResolvedNow({
+    playlistNameOverride: suggested,
+    appendModeOverride: false,
+    replaceExisting: false,
+  });
+  if (batch) emit('navigateDownloads');
+}
+
+async function handleConflictReplace() {
+  const batch = await gen.downloadResolvedNow({
+    appendModeOverride: false,
+    replaceExisting: true,
+  });
+  if (batch) emit('navigateDownloads');
+}
 
 const preview = computed(() => previewTracklist(debouncedRawLines.value));
 const hasEditorContent = computed(
@@ -74,15 +165,26 @@ async function handleSaveDraft() {
 
 function handleClear() {
   if (!hasEditorContent.value) {
+    showAiCopiedGuide.value = false;
     gen.resetAll();
     return;
   }
-  requestOrConfirm('clear', () => gen.resetAll());
+  requestOrConfirm('clear', () => {
+    showAiCopiedGuide.value = false;
+    gen.resetAll();
+  });
+}
+
+async function handleStartResolve() {
+  await gen.startResolve();
+  if (isPoordooytifyPlugin && gen.autoPublish && gen.activeDownloadBatchId) {
+    emit('navigateDownloads');
+  }
 }
 
 function handleEditorShortcut() {
   if (!gen.resolving && gen.rawLines.trim()) {
-    void gen.startResolve();
+    void handleStartResolve();
   }
 }
 
@@ -149,11 +251,15 @@ async function handleCopyAiPrompt() {
     appendPlaylistItemCount: gen.appendPlaylistItemCount,
     rawLines: gen.rawLines,
     includeContext: true,
+    brand: isPoordooytifyPlugin ? 'poordooytify' : 'ytm-deck',
   });
   try {
     await copyTextToClipboard(prompt);
     gen.actionError = null;
     triggerAiPromptCopied();
+    if (isPoordooytifyPlugin) {
+      showAiCopiedGuide.value = true;
+    }
   } catch (e) {
     gen.actionError = e instanceof Error ? e.message : String(e);
   }
@@ -163,9 +269,14 @@ async function handleCopyAiPrompt() {
 <template>
   <div class="space-y-6">
     <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4 sm:space-y-5">
-      <!-- Target Mode Switch -->
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex w-full sm:w-auto sm:inline-flex rounded-xl bg-[var(--muted)] p-1">
+      <!-- Target Mode Switch (Desktop & Standalone Web) -->
+      <div
+        v-if="!isPoordooytifyPlugin"
+        class="flex flex-wrap items-center justify-between gap-3"
+      >
+        <div
+          class="flex w-full sm:w-auto sm:inline-flex rounded-xl bg-[var(--muted)] p-1"
+        >
           <button
             type="button"
             :class="[
@@ -216,35 +327,100 @@ async function handleCopyAiPrompt() {
       </div>
 
       <!-- Playlist Metadata Form -->
-      <div v-if="gen.mode === 'new'" class="grid gap-4 sm:grid-cols-3">
-        <div class="sm:col-span-2 space-y-1.5">
-          <label class="text-xs font-medium text-[var(--muted-foreground)]">Playlist Name</label>
+      <div v-if="gen.mode === 'new' || isPoordooytifyPlugin" class="grid gap-4 sm:grid-cols-3">
+        <div :class="[isPoordooytifyPlugin ? 'sm:col-span-3' : 'sm:col-span-2', 'space-y-1.5']">
+          <div v-if="isPoordooytifyPlugin" class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <label class="text-xs font-medium text-[var(--muted-foreground)]">Playlist Name</label>
+              <span
+                v-if="gen.playlistName.length > 0"
+                :class="[
+                  'text-[11px] tabular-nums',
+                  isPlaylistNameLong
+                    ? 'font-semibold text-orange-600 dark:text-orange-400'
+                    : 'text-[var(--muted-foreground)]',
+                ]"
+              >
+                {{ gen.playlistName.length }}/{{ PLAYLIST_NAME_MAX_RECOMMENDED }}
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <Button variant="outline" size="sm" :disabled="!gen.rawLines.trim()" @click="handleSaveDraft">
+                <Check v-if="draftSavedFeedback" class="h-3.5 w-3.5 text-emerald-500" />
+                <BookmarkPlus v-else class="h-3.5 w-3.5" />
+                {{ draftSavedFeedback ? 'Draft Saved!' : 'Save Draft' }}
+              </Button>
+              <Button
+                :variant="confirmingKey === 'clear' ? 'danger' : 'ghost'"
+                size="sm"
+                :disabled="!hasEditorContent"
+                @click="handleClear"
+              >
+                <RotateCcw class="h-3.5 w-3.5" />
+                {{ confirmingKey === 'clear' ? 'Confirm Clear?' : 'Clear' }}
+              </Button>
+            </div>
+          </div>
+          <div v-else class="flex items-center justify-between gap-2">
+            <label class="text-xs font-medium text-[var(--muted-foreground)]">Playlist Name</label>
+            <span
+              v-if="gen.playlistName.length > 0"
+              :class="[
+                'text-[11px] tabular-nums',
+                isPlaylistNameLong
+                  ? 'font-semibold text-orange-600 dark:text-orange-400'
+                  : 'text-[var(--muted-foreground)]',
+              ]"
+            >
+              {{ gen.playlistName.length }}/{{ PLAYLIST_NAME_MAX_RECOMMENDED }}
+            </span>
+          </div>
           <input
             :value="gen.playlistName"
             type="text"
             placeholder="Late Night Studio Mix"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            :class="[
+              'w-full rounded-xl border bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 transition-colors',
+              isPlaylistNameLong
+                ? 'border-orange-500 text-orange-600 dark:text-orange-400 focus:ring-orange-500/50'
+                : 'border-[var(--input)] focus:ring-[var(--ring)]',
+            ]"
             @input="handlePlaylistNameInput"
           />
+          <p
+            v-if="isPlaylistNameLong"
+            class="text-[11px] text-orange-600 dark:text-orange-400"
+          >
+            Shorter titles (32 characters or fewer) display cleanly without getting cut off.
+          </p>
+          <div
+            v-if="gen.existingPlaylistInfo?.exists && gen.playlistName.trim()"
+            class="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+          >
+            <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              Already exists in library ({{ gen.existingPlaylistInfo.existingTrackCount }} tracks) — you'll be asked to Append, Replace, or Save as new when publishing.
+            </span>
+          </div>
         </div>
-        <div class="space-y-1.5">
+        <div v-if="!isPoordooytifyPlugin" class="space-y-1.5">
           <label class="text-xs font-medium text-[var(--muted-foreground)]">Visibility</label>
           <select
             v-model="gen.privacy"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           >
             <option value="public">Public (Default)</option>
             <option value="unlisted">Unlisted</option>
             <option value="private">Private</option>
           </select>
         </div>
-        <div class="sm:col-span-3 space-y-1.5">
+        <div v-if="!isPoordooytifyPlugin" class="sm:col-span-3 space-y-1.5">
           <label class="text-xs font-medium text-[var(--muted-foreground)]">Description (Optional)</label>
           <input
             v-model="gen.playlistDescription"
             type="text"
             placeholder="Official studio masters curated with YTM-Deck"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           />
         </div>
       </div>
@@ -256,7 +432,7 @@ async function handleCopyAiPrompt() {
         <div class="flex gap-2">
           <select
             :value="gen.appendPlaylistId ?? ''"
-            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @change="handlePlaylistSelect"
           >
             <option value="" disabled>Select one of your YouTube playlists...</option>
@@ -275,8 +451,8 @@ async function handleCopyAiPrompt() {
         </div>
       </div>
 
-      <!-- Poordooytify Library Folder -->
-      <div class="space-y-1.5">
+      <!-- Poordooytify Library Folder (Desktop only) -->
+      <div v-if="isDesktopHostRef" class="space-y-1.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <label class="text-xs font-medium text-[var(--muted-foreground)]">
             Poordooytify Library Folder (stores <code class="font-mono">.opus</code> audio + relative <code class="font-mono">.m3u8</code>)
@@ -288,56 +464,118 @@ async function handleCopyAiPrompt() {
             <Check class="h-3 w-3" />
             Saved
           </span>
-          <span
-            v-else-if="!isDesktopHostRef"
-            class="text-[11px] text-[var(--muted-foreground)]"
-          >
-            Synced from desktop host settings
-          </span>
         </div>
 
-        <template v-if="isDesktopHostRef">
-          <div class="flex flex-wrap items-center gap-2">
-            <input
-              v-model="libraryBaseDirInput"
-              type="text"
-              :placeholder="authStore.settingsView?.defaultDownloadBaseDir || 'Music/ytm-deck'"
-              class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/50"
-              @blur="persistLibraryBaseDir(libraryBaseDirInput)"
-              @keydown.enter.prevent="persistLibraryBaseDir(libraryBaseDirInput)"
-            />
-            <Button variant="outline" size="sm" @click="handleBrowseFolder">
-              <FolderOpen class="h-3.5 w-3.5" />
-              Browse
-            </Button>
-            <Button
-              v-if="libraryBaseDirInput.trim()"
-              variant="ghost"
-              size="sm"
-              @click="
-                libraryBaseDirInput = '';
-                void persistLibraryBaseDir('');
-              "
-            >
-              Reset
-            </Button>
-          </div>
-          <div class="text-[11px] font-mono text-[var(--muted-foreground)] truncate" :title="defaultDownloadPreview">
-            Playlist output: {{ defaultDownloadPreview }}
-          </div>
-        </template>
-        <div
-          v-else
-          class="rounded-xl border border-[var(--border)] bg-[var(--muted)]/50 px-3.5 py-2 font-mono text-xs text-[var(--muted-foreground)] truncate"
-          :title="defaultDownloadPreview"
-        >
-          {{ defaultDownloadPreview }}
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            v-model="libraryBaseDirInput"
+            type="text"
+            :placeholder="authStore.settingsView?.defaultDownloadBaseDir || 'Music/ytm-deck'"
+            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            @blur="persistLibraryBaseDir(libraryBaseDirInput)"
+            @keydown.enter.prevent="persistLibraryBaseDir(libraryBaseDirInput)"
+          />
+          <Button variant="outline" size="sm" @click="handleBrowseFolder">
+            <FolderOpen class="h-3.5 w-3.5" />
+            Browse
+          </Button>
+          <Button
+            v-if="libraryBaseDirInput.trim()"
+            variant="ghost"
+            size="sm"
+            @click="
+              libraryBaseDirInput = '';
+              void persistLibraryBaseDir('');
+            "
+          >
+            Reset
+          </Button>
+        </div>
+        <div class="text-[11px] font-mono text-[var(--muted-foreground)] truncate" :title="defaultDownloadPreview">
+          Playlist output: {{ defaultDownloadPreview }}
         </div>
       </div>
 
       <!-- Song List Editor -->
       <div class="space-y-2">
-        <div class="flex flex-wrap items-center justify-between gap-2">
+        <template v-if="isPoordooytifyPlugin">
+          <div class="space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <label class="text-xs font-semibold text-[var(--foreground)]">Song List</label>
+              <div class="flex flex-wrap items-center justify-end gap-1.5">
+                <Badge tone="neutral">{{ preview.validLines }} songs</Badge>
+                <Badge v-if="preview.duplicateLines > 0" tone="warning">
+                  {{ preview.duplicateLines }} duplicate(s)
+                </Badge>
+                <Badge v-if="preview.missingSeparatorLines > 0" tone="danger">
+                  {{ preview.missingSeparatorLines }} missing "-"
+                </Badge>
+              </div>
+            </div>
+            <p class="text-[11px] text-[var(--muted-foreground)]">
+              One per line: <code class="font-mono">Artist - Title</code>
+            </p>
+          </div>
+
+          <Button
+            variant="outline"
+            size="lg"
+            class="w-full justify-center border-[var(--accent-border)] bg-[var(--accent-bg)]/40 hover:bg-[var(--accent-bg)]/70"
+            @click="handleCopyAiPrompt"
+          >
+            <Check v-if="aiPromptCopied" class="h-4 w-4 text-emerald-500" />
+            <WandSparkles v-else class="h-4 w-4 text-[var(--accent-fg)]" />
+            {{
+              aiPromptCopied
+                ? 'Prompt Copied!'
+                : gen.rawLines.trim()
+                  ? 'Need more songs? Copy AI Prompt'
+                  : 'Need song ideas? Copy AI Prompt'
+            }}
+          </Button>
+
+          <div
+            v-if="showAiCopiedGuide"
+            class="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs space-y-2"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-start gap-2 min-w-0">
+                <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+                <div class="space-y-0.5">
+                  <div class="font-semibold text-emerald-700 dark:text-emerald-300">
+                    Prompt copied!
+                  </div>
+                  <p class="text-[var(--muted-foreground)] leading-relaxed">
+                    Paste it into ChatGPT or Gemini, answer the quick questions, then paste the generated song list below.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss prompt guide"
+                class="shrink-0 rounded p-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
+                @click="showAiCopiedGuide = false"
+              >
+                <X class="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 pt-0.5">
+              <Button
+                v-for="target in AI_CHAT_TARGETS"
+                :key="target.id"
+                variant="outline"
+                size="sm"
+                @click="openExternalUrl(target.url)"
+              >
+                <ExternalLink class="h-3 w-3" />
+                {{ target.label }}
+              </Button>
+            </div>
+          </div>
+        </template>
+
+        <div v-else class="flex flex-wrap items-center justify-between gap-2">
           <label class="text-xs font-medium text-[var(--muted-foreground)]">
             Song List (one per line: <code class="font-mono">Artist - Title</code>)
           </label>
@@ -382,7 +620,8 @@ async function handleCopyAiPrompt() {
         <textarea
           v-model="gen.rawLines"
           rows="9"
-          class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] p-3.5 font-mono text-sm sm:text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-rose-500/50"
+          wrap="off"
+          class="w-full whitespace-pre overflow-auto rounded-xl border border-[var(--input)] bg-[var(--background)] p-3.5 font-mono text-sm sm:text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           placeholder="Daft Punk - Instant Crush&#10;Radiohead - Weird Fishes/Arpeggi&#10;Fleetwood Mac - Dreams&#10;Blink-182 - All the Small Things"
           @keydown.ctrl.enter.prevent="handleEditorShortcut"
           @keydown.meta.enter.prevent="handleEditorShortcut"
@@ -395,15 +634,21 @@ async function handleCopyAiPrompt() {
       <!-- Matching Options & CTA -->
       <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex flex-col gap-2 text-xs">
-          <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input v-model="gen.verifyAutoGenerated" type="checkbox" class="h-4 w-4 accent-rose-600" />
+          <label v-if="!isPoordooytifyPlugin" class="inline-flex items-center gap-2 cursor-pointer">
+            <input v-model="gen.verifyAutoGenerated" type="checkbox" class="h-4 w-4 accent-[var(--primary)]" />
             <span>
               Verify matched tracks via Data API (<code>"Auto-generated by YouTube"</code>, 1 unit / 50 songs)
             </span>
           </label>
           <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input v-model="gen.autoPublish" type="checkbox" class="h-4 w-4 accent-rose-600" />
-            <span>Auto-publish immediately after resolving (skip manual Review)</span>
+            <input v-model="gen.autoPublish" type="checkbox" class="h-4 w-4 accent-[var(--primary)]" />
+            <span>
+              {{
+                isPoordooytifyPlugin
+                  ? 'Auto-publish to Poordooytify after resolving'
+                  : 'Auto-publish immediately after resolving (skip manual Review)'
+              }}
+            </span>
           </label>
         </div>
 
@@ -411,7 +656,7 @@ async function handleCopyAiPrompt() {
           size="lg"
           class="w-full sm:w-auto"
           :disabled="gen.resolving || !gen.rawLines.trim()"
-          @click="gen.startResolve"
+          @click="handleStartResolve"
         >
           <Loader2 v-if="gen.resolving" class="h-4 w-4 animate-spin" />
           <Sparkles v-else-if="gen.autoPublish" class="h-4 w-4" />
@@ -419,9 +664,13 @@ async function handleCopyAiPrompt() {
           {{
             gen.resolving
               ? `Resolving (${gen.resolveProgressCompleted}/${gen.resolveProgressTotal})...`
-              : gen.autoPublish
-                ? 'Resolve & Auto-Publish'
-                : 'Resolve Tracks (0 Search Quota)'
+              : isPoordooytifyPlugin
+                ? gen.autoPublish
+                  ? 'Find & Publish'
+                  : 'Find Songs'
+                : gen.autoPublish
+                  ? 'Resolve & Auto-Publish'
+                  : 'Resolve Tracks (0 Search Quota)'
           }}
         </Button>
       </div>
@@ -444,5 +693,65 @@ async function handleCopyAiPrompt() {
 
     <ResolveReviewTable @navigate-downloads="emit('navigateDownloads')" />
     <AiPromptModal v-model:open="aiPromptModalOpen" />
+
+    <!-- Existing Playlist Conflict Choice Modal -->
+    <Dialog
+      :open="Boolean(gen.pendingConflictCheck)"
+      title="Playlist Already Exists"
+      max-width-class="max-w-md"
+      @update:open="!$event && (gen.pendingConflictCheck = null)"
+    >
+      <div v-if="gen.pendingConflictCheck" class="space-y-4 text-xs">
+        <p class="text-[var(--muted-foreground)] leading-relaxed">
+          <strong class="text-[var(--foreground)]">
+            “{{ stripOwnerSuffix(gen.pendingConflictCheck.playlistName, pluginUsername) }}”
+          </strong>
+          already exists in your library ({{ gen.pendingConflictCheck.existingTrackCount }}
+          {{ gen.pendingConflictCheck.existingTrackCount === 1 ? 'track' : 'tracks' }}).
+          How would you like to proceed?
+        </p>
+
+        <div class="space-y-2">
+          <Button
+            variant="primary"
+            size="lg"
+            class="w-full justify-start"
+            :disabled="gen.startingDownload"
+            @click="handleConflictAppend"
+          >
+            <PlusSquare class="h-4 w-4 shrink-0" />
+            <span class="truncate">Append to Existing (keep old + add new)</span>
+          </Button>
+
+          <Button
+            variant="outline"
+            size="lg"
+            class="w-full justify-start"
+            :disabled="gen.startingDownload"
+            @click="handleConflictSaveNew"
+          >
+            <BookmarkPlus class="h-4 w-4 shrink-0" />
+            <span class="truncate">Save as “{{ gen.pendingConflictCheck.suggestedNewName }}”</span>
+          </Button>
+
+          <Button
+            variant="outline"
+            size="lg"
+            class="w-full justify-start border-red-500/40 text-red-600 hover:bg-red-500/10 hover:text-red-600 dark:text-red-400"
+            :disabled="gen.startingDownload"
+            @click="handleConflictReplace"
+          >
+            <Trash2 class="h-4 w-4 shrink-0" />
+            <span class="truncate">Replace Existing (remove old tracks)</span>
+          </Button>
+        </div>
+
+        <div class="flex justify-end pt-1">
+          <Button variant="ghost" size="sm" @click="gen.pendingConflictCheck = null">
+            Cancel
+          </Button>
+        </div>
+      </div>
+    </Dialog>
   </div>
 </template>
