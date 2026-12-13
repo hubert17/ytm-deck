@@ -9,14 +9,15 @@ import {
   resolveEffectiveCategory,
 } from '../src/utils/categories.ts';
 
-test('CATEGORY_OPTION_GROUPS covers 59 canonical directories with frcalt', () => {
+test('CATEGORY_OPTION_GROUPS covers 60 canonical directories with OPM/Regional and frcalt', () => {
   const allValues = CATEGORY_OPTION_GROUPS.flatMap((g) => g.options.map((o) => o.value));
-  assert.equal(allValues.length, 59);
+  assert.equal(allValues.length, 60);
   assert.ok(allValues.includes('1960s/Platinum_slow'));
   assert.ok(allValues.includes('1980s/Silver_dance'));
   assert.ok(allValues.includes('1990s/Bronze_frcalt'));
   assert.ok(allValues.includes('OPM/1980s/Silver_slow'));
   assert.ok(allValues.includes('OPM/2020s/Chrome_frcalt'));
+  assert.ok(allValues.includes('OPM/Regional'));
   assert.ok(allValues.includes('Japanese'));
   assert.ok(allValues.includes('Mandarin'));
   assert.ok(allValues.includes('Uncategorized'));
@@ -43,6 +44,26 @@ test('parseInlineCategorySuffix mirrors Rust parser and preserves colons in titl
     trackText: 'YOASOBI - Idol',
     category: 'Japanese',
   });
+  assert.deepEqual(parseInlineCategorySuffix('Missing Filemon - Sinesine : OPM, Regional'), {
+    trackText: 'Missing Filemon - Sinesine',
+    category: 'OPM/Regional',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Missing Filemon - Sinesine : OPM/Regional'), {
+    trackText: 'Missing Filemon - Sinesine',
+    category: 'OPM/Regional',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Kurt Fick - Hahahahasula : Vispop'), {
+    trackText: 'Kurt Fick - Hahahahasula',
+    category: 'OPM/Regional',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Phylum - Wanted Pangga : Bisrock'), {
+    trackText: 'Phylum - Wanted Pangga',
+    category: 'OPM/Regional',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Artist - Song: Regional'), {
+    trackText: 'Artist - Song: Regional',
+    category: null,
+  });
   assert.deepEqual(parseInlineCategorySuffix('Artist - Song: Part 2'), {
     trackText: 'Artist - Song: Part 2',
     category: null,
@@ -68,8 +89,10 @@ test('detectCategoryFromScript and resolveEffectiveCategory follow expected prec
 
 test('formatCategoryLabel and normalizeCanonicalCategory format cleanly', () => {
   assert.equal(normalizeCanonicalCategory('opm/1980s/silver_frcalt'), 'OPM/1980s/Silver_frcalt');
+  assert.equal(normalizeCanonicalCategory('opm/regional'), 'OPM/Regional');
   assert.equal(normalizeCanonicalCategory('../etc'), null);
   assert.equal(formatCategoryLabel('1980s/Silver_slow'), '1980s · Silver Slow');
   assert.equal(formatCategoryLabel('OPM/1990s/Bronze_frcalt'), 'OPM 1990s · Bronze FRC/Alt');
+  assert.equal(formatCategoryLabel('OPM/Regional'), 'OPM · Regional');
   assert.equal(formatCategoryLabel('Japanese'), 'Japanese');
 });

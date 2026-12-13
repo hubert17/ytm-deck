@@ -39,6 +39,8 @@ test('buildAiPlaylistPrompt returns clean chat-ready prompt without YAML frontma
   assert.match(prompt, /Artist - Title : <category>/);
   assert.match(prompt, /James Ingram - Just Once : 1980s, slow/);
   assert.match(prompt, /Ric Segreto - Don't Know What To Do : OPM, 1980s, slow/);
+  assert.match(prompt, /OPM, Regional/);
+  assert.match(prompt, /Missing Filemon - Sinesine : OPM, Regional/);
   assert.match(prompt, /frcalt/);
   assert.match(prompt, /Generate the songlist now/);
   assert.match(prompt, /\(Live\)/);

@@ -125,6 +125,7 @@ pub enum TrackCategory {
         decade: Decade,
         tempo: TempoGenre,
     },
+    OpmRegional,
     Japanese,
     Mandarin,
     Uncategorized,
@@ -150,6 +151,7 @@ impl TrackCategory {
                     )
                 }
             }
+            Self::OpmRegional => "OPM/Regional".to_string(),
             Self::Japanese => "Japanese".to_string(),
             Self::Mandarin => "Mandarin".to_string(),
             Self::Uncategorized => "Uncategorized".to_string(),
@@ -168,6 +170,9 @@ impl TrackCategory {
             .to_string();
         if cleaned.is_empty() || cleaned.contains("..") {
             return None;
+        }
+        if cleaned.eq_ignore_ascii_case("OPM/Regional") {
+            return Some(Self::OpmRegional);
         }
         if cleaned.eq_ignore_ascii_case("Japanese") {
             return Some(Self::Japanese);
@@ -204,7 +209,7 @@ impl TrackCategory {
     }
 
     pub fn all_canonical_dirs() -> Vec<String> {
-        let mut dirs = Vec::with_capacity(59);
+        let mut dirs = Vec::with_capacity(60);
         for &opm in &[false, true] {
             for &decade in Decade::ALL {
                 for &tempo in TempoGenre::ALL {
@@ -212,6 +217,7 @@ impl TrackCategory {
                 }
             }
         }
+        dirs.push(Self::OpmRegional.relative_dir());
         dirs.push(Self::Japanese.relative_dir());
         dirs.push(Self::Mandarin.relative_dir());
         dirs.push(Self::Uncategorized.relative_dir());
@@ -226,6 +232,8 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
     }
 
     let mut opm = false;
+    let mut regional_keyword = false;
+    let mut ph_regional = false;
     let mut japanese = false;
     let mut mandarin = false;
     let mut uncategorized = false;
@@ -241,6 +249,16 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
         match lower.as_str() {
             "opm" | "philippine" | "philippines" | "pinoy" | "filipino" => {
                 opm = true;
+                continue;
+            }
+            "regional" => {
+                regional_keyword = true;
+                continue;
+            }
+            "opm/regional" | "opm regional" | "opm-regional" | "vispop" | "bisrock"
+            | "bisaya" | "cebuano" | "ilokano" | "ilocano" | "hiligaynon" | "ilonggo"
+            | "kapampangan" | "waray" | "bikol" | "bicol" | "chavacano" => {
+                ph_regional = true;
                 continue;
             }
             "japanese" | "japan" | "jpop" | "j-pop" | "jrock" | "j-rock" | "city pop"
@@ -281,16 +299,27 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
         return None;
     }
 
-    if japanese && !mandarin && !opm && !uncategorized {
+    if japanese && !mandarin && !opm && !uncategorized && !regional_keyword && !ph_regional {
         return Some(TrackCategory::Japanese);
     }
-    if mandarin && !japanese && !opm && !uncategorized {
+    if mandarin && !japanese && !opm && !uncategorized && !regional_keyword && !ph_regional {
         return Some(TrackCategory::Mandarin);
     }
-    if uncategorized && !opm && !japanese && !mandarin && decade.is_none() && tempo.is_none() {
+    if uncategorized
+        && !opm
+        && !japanese
+        && !mandarin
+        && !regional_keyword
+        && !ph_regional
+        && decade.is_none()
+        && tempo.is_none()
+    {
         return Some(TrackCategory::Uncategorized);
     }
-    if !japanese && !mandarin && !uncategorized {
+    if (ph_regional || (opm && regional_keyword)) && !japanese && !mandarin && !uncategorized {
+        return Some(TrackCategory::OpmRegional);
+    }
+    if !japanese && !mandarin && !uncategorized && !regional_keyword && !ph_regional {
         if let (Some(d), Some(t)) = (decade, tempo) {
             return Some(TrackCategory::Decade {
                 opm,
@@ -398,10 +427,15 @@ mod tests {
             assert_eq!(TrackCategory::from_relative_dir(&opm_path), Some(opm_cat));
         }
 
+        assert_eq!(TrackCategory::OpmRegional.relative_dir(), "OPM/Regional");
+        assert_eq!(
+            TrackCategory::from_relative_dir("opm/regional"),
+            Some(TrackCategory::OpmRegional)
+        );
         assert_eq!(TrackCategory::Japanese.relative_dir(), "Japanese");
         assert_eq!(TrackCategory::Mandarin.relative_dir(), "Mandarin");
         assert_eq!(TrackCategory::Uncategorized.relative_dir(), "Uncategorized");
-        assert_eq!(TrackCategory::all_canonical_dirs().len(), 59);
+        assert_eq!(TrackCategory::all_canonical_dirs().len(), 60);
     }
 
     #[test]
@@ -430,6 +464,26 @@ mod tests {
         let (track6, cat6) = parse_inline_category_suffix("Jay Chou - Nocturne : Mandarin");
         assert_eq!(track6, "Jay Chou - Nocturne");
         assert_eq!(cat6, Some(TrackCategory::Mandarin));
+
+        let (track7, cat7) = parse_inline_category_suffix("Missing Filemon - Sinesine : OPM, Regional");
+        assert_eq!(track7, "Missing Filemon - Sinesine");
+        assert_eq!(cat7, Some(TrackCategory::OpmRegional));
+
+        let (track8, cat8) = parse_inline_category_suffix("Missing Filemon - Sinesine : OPM/Regional");
+        assert_eq!(track8, "Missing Filemon - Sinesine");
+        assert_eq!(cat8, Some(TrackCategory::OpmRegional));
+
+        let (track9, cat9) = parse_inline_category_suffix("Kurt Fick - Hahahahasula : Vispop");
+        assert_eq!(track9, "Kurt Fick - Hahahahasula");
+        assert_eq!(cat9, Some(TrackCategory::OpmRegional));
+
+        let (track10, cat10) = parse_inline_category_suffix("Phylum - Wanted Pangga : Bisrock");
+        assert_eq!(track10, "Phylum - Wanted Pangga");
+        assert_eq!(cat10, Some(TrackCategory::OpmRegional));
+
+        let (track11, cat11) = parse_inline_category_suffix("Aggressive Audio - Lingin : OPM, Bisrock");
+        assert_eq!(track11, "Aggressive Audio - Lingin");
+        assert_eq!(cat11, Some(TrackCategory::OpmRegional));
     }
 
     #[test]
@@ -449,6 +503,10 @@ mod tests {
         let (t4, c4) = parse_inline_category_suffix("Artist - Title : 1980s");
         assert_eq!(t4, "Artist - Title : 1980s");
         assert_eq!(c4, None);
+
+        let (t5, c5) = parse_inline_category_suffix("Artist - Song: Regional");
+        assert_eq!(t5, "Artist - Song: Regional");
+        assert_eq!(c5, None);
     }
 
     #[test]

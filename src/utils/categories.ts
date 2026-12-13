@@ -46,13 +46,16 @@ export const CATEGORY_OPTION_GROUPS: readonly CategoryOptionGroup[] = [
     ),
   },
   {
-    group: 'OPM (1960s – 2020s)',
-    options: DECADES.flatMap((d) =>
-      TEMPOS.map((t) => ({
-        value: `OPM/${d.folder}/${d.metal}_${t.suffix}`,
-        label: `OPM ${d.folder} · ${d.metal} — ${t.label}`,
-      }))
-    ),
+    group: 'OPM (1960s – 2020s & Regional)',
+    options: [
+      ...DECADES.flatMap((d) =>
+        TEMPOS.map((t) => ({
+          value: `OPM/${d.folder}/${d.metal}_${t.suffix}`,
+          label: `OPM ${d.folder} · ${d.metal} — ${t.label}`,
+        }))
+      ),
+      { value: 'OPM/Regional', label: 'OPM · Regional (Vispop / Bisrock)' },
+    ],
   },
   {
     group: 'Language & Other',
@@ -167,6 +170,8 @@ export function parseCategoryTokens(rawTags: string): string | null {
   if (!trimmed) return null;
 
   let opm = false;
+  let regionalKeyword = false;
+  let phRegional = false;
   let japanese = false;
   let mandarin = false;
   let uncategorized = false;
@@ -180,6 +185,33 @@ export function parseCategoryTokens(rawTags: string): string | null {
 
     if (['opm', 'philippine', 'philippines', 'pinoy', 'filipino'].includes(lower)) {
       opm = true;
+      continue;
+    }
+    if (lower === 'regional') {
+      regionalKeyword = true;
+      continue;
+    }
+    if (
+      [
+        'opm/regional',
+        'opm regional',
+        'opm-regional',
+        'vispop',
+        'bisrock',
+        'bisaya',
+        'cebuano',
+        'ilokano',
+        'ilocano',
+        'hiligaynon',
+        'ilonggo',
+        'kapampangan',
+        'waray',
+        'bikol',
+        'bicol',
+        'chavacano',
+      ].includes(lower)
+    ) {
+      phRegional = true;
       continue;
     }
     if (['japanese', 'japan', 'jpop', 'j-pop', 'jrock', 'j-rock', 'city pop', 'citypop'].includes(lower)) {
@@ -220,10 +252,28 @@ export function parseCategoryTokens(rawTags: string): string | null {
     return null;
   }
 
-  if (japanese && !mandarin && !opm && !uncategorized) return 'Japanese';
-  if (mandarin && !japanese && !opm && !uncategorized) return 'Mandarin';
-  if (uncategorized && !opm && !japanese && !mandarin && !decade && !tempo) return 'Uncategorized';
-  if (!japanese && !mandarin && !uncategorized && decade && tempo) {
+  if (japanese && !mandarin && !opm && !uncategorized && !regionalKeyword && !phRegional) {
+    return 'Japanese';
+  }
+  if (mandarin && !japanese && !opm && !uncategorized && !regionalKeyword && !phRegional) {
+    return 'Mandarin';
+  }
+  if (
+    uncategorized &&
+    !opm &&
+    !japanese &&
+    !mandarin &&
+    !regionalKeyword &&
+    !phRegional &&
+    !decade &&
+    !tempo
+  ) {
+    return 'Uncategorized';
+  }
+  if ((phRegional || (opm && regionalKeyword)) && !japanese && !mandarin && !uncategorized) {
+    return 'OPM/Regional';
+  }
+  if (!japanese && !mandarin && !uncategorized && !regionalKeyword && !phRegional && decade && tempo) {
     const base = `${decade.folder}/${decade.metal}_${tempo.suffix}`;
     return opm ? `OPM/${base}` : base;
   }
@@ -297,6 +347,7 @@ export function formatCategoryLabel(relDir: string | null | undefined): string {
   if (norm === 'Japanese' || norm === 'Mandarin' || norm === 'Uncategorized') {
     return norm;
   }
+  if (norm === 'OPM/Regional') return 'OPM · Regional';
   const parts = norm.split('/');
   const opm = parts[0] === 'OPM';
   const decade = opm ? parts[1] : parts[0];

@@ -134,7 +134,8 @@ Artist - Title : <category>
 
 Use these exact category rules after \` : \`:
 - **Western / International (1960s–2020s):** \`Artist - Title : <decade>, <tempo>\` (example: \`James Ingram - Just Once : 1980s, slow\`)
-- **OPM (Philippine music):** \`Artist - Title : OPM, <decade>, <tempo>\` (example: \`Ric Segreto - Don't Know What To Do : OPM, 1980s, slow\`)
+- **OPM (Philippine music — Tagalog/English):** \`Artist - Title : OPM, <decade>, <tempo>\` (example: \`Ric Segreto - Don't Know What To Do : OPM, 1980s, slow\`)
+- **OPM Regional (non-Tagalog PH regional languages — Vispop, Bisrock, Bisaya, Ilokano, Hiligaynon, etc.):** \`Artist - Title : OPM, Regional\` (example: \`Missing Filemon - Sinesine : OPM, Regional\`)
 - **Allowed decades** (use the track's chart/radio peak era): \`1960s\`, \`1970s\`, \`1980s\`, \`1990s\`, \`2000s\`, \`2010s\`, \`2020s\`
 - **Allowed tempo/genre slots** (pick the best single fit): \`slow\` (ballads/chill), \`upbeat\` (pop/rock/midtempo), \`dance\` (dance/retro/new wave/disco), \`frcalt\` (folk rock, country, alternative)
 - **Japanese / Mandarin:** \`Artist - Title : Japanese\` (example: \`YOASOBI - Idol : Japanese\`) or \`Artist - Title : Mandarin\`
@@ -190,7 +191,8 @@ Artist - Title : <category>
 
 Use these exact category rules after \` : \`:
 - **Western / International (1960s–2020s):** \`Artist - Title : <decade>, <tempo>\` (example: \`James Ingram - Just Once : 1980s, slow\`)
-- **OPM (Philippine music):** \`Artist - Title : OPM, <decade>, <tempo>\` (example: \`Ric Segreto - Don't Know What To Do : OPM, 1980s, slow\`)
+- **OPM (Philippine music — Tagalog/English):** \`Artist - Title : OPM, <decade>, <tempo>\` (example: \`Ric Segreto - Don't Know What To Do : OPM, 1980s, slow\`)
+- **OPM Regional (non-Tagalog PH regional languages — Vispop, Bisrock, Bisaya, Ilokano, Hiligaynon, etc.):** \`Artist - Title : OPM, Regional\` (example: \`Missing Filemon - Sinesine : OPM, Regional\`)
 - **Allowed decades** (use the track's chart/radio peak era): \`1960s\`, \`1970s\`, \`1980s\`, \`1990s\`, \`2000s\`, \`2010s\`, \`2020s\`
 - **Allowed tempo/genre slots** (pick the best single fit): \`slow\` (ballads/chill), \`upbeat\` (pop/rock/midtempo), \`dance\` (dance/retro/new wave/disco), \`frcalt\` (folk rock, country, alternative)
 - **Japanese / Mandarin:** \`Artist - Title : Japanese\` (example: \`YOASOBI - Idol : Japanese\`) or \`Artist - Title : Mandarin\`
