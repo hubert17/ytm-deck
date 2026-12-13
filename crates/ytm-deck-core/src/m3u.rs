@@ -459,7 +459,7 @@ fn strip_trailing_bracket_id(stem: &str) -> &str {
 }
 
 /// Prune missing files/dangling aliases and passively seed unindexed `.opus` files
-/// inside the 60 canonical category directories.
+/// inside the 61 canonical category directories.
 pub fn sync_library_index_with_disk(base_dir: &Path, index: &mut LibraryIndex) -> bool {
     let mut changed = false;
 

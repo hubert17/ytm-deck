@@ -128,6 +128,7 @@ pub enum TrackCategory {
     OpmRegional,
     Japanese,
     Mandarin,
+    Worship,
     Uncategorized,
 }
 
@@ -154,6 +155,7 @@ impl TrackCategory {
             Self::OpmRegional => "OPM/Regional".to_string(),
             Self::Japanese => "Japanese".to_string(),
             Self::Mandarin => "Mandarin".to_string(),
+            Self::Worship => "Worship".to_string(),
             Self::Uncategorized => "Uncategorized".to_string(),
         }
     }
@@ -179,6 +181,9 @@ impl TrackCategory {
         }
         if cleaned.eq_ignore_ascii_case("Mandarin") {
             return Some(Self::Mandarin);
+        }
+        if cleaned.eq_ignore_ascii_case("Worship") {
+            return Some(Self::Worship);
         }
         if cleaned.eq_ignore_ascii_case("Uncategorized") {
             return Some(Self::Uncategorized);
@@ -209,7 +214,7 @@ impl TrackCategory {
     }
 
     pub fn all_canonical_dirs() -> Vec<String> {
-        let mut dirs = Vec::with_capacity(60);
+        let mut dirs = Vec::with_capacity(61);
         for &opm in &[false, true] {
             for &decade in Decade::ALL {
                 for &tempo in TempoGenre::ALL {
@@ -220,6 +225,7 @@ impl TrackCategory {
         dirs.push(Self::OpmRegional.relative_dir());
         dirs.push(Self::Japanese.relative_dir());
         dirs.push(Self::Mandarin.relative_dir());
+        dirs.push(Self::Worship.relative_dir());
         dirs.push(Self::Uncategorized.relative_dir());
         dirs
     }
@@ -237,6 +243,7 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
     let mut japanese = false;
     let mut mandarin = false;
     let mut korean = false;
+    let mut worship = false;
     let mut uncategorized = false;
     let mut decade: Option<Decade> = None;
     let mut tempo: Option<TempoGenre> = None;
@@ -277,6 +284,11 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
                 korean = true;
                 continue;
             }
+            "worship" | "gospel" | "christian" | "ccm" | "praise" | "praise & worship"
+            | "praise and worship" => {
+                worship = true;
+                continue;
+            }
             "uncategorized" => {
                 uncategorized = true;
                 continue;
@@ -306,11 +318,25 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
         return None;
     }
 
-    if japanese && !mandarin && !korean && !opm && !uncategorized && !regional_keyword && !ph_regional
+    if japanese
+        && !mandarin
+        && !korean
+        && !worship
+        && !opm
+        && !uncategorized
+        && !regional_keyword
+        && !ph_regional
     {
         return Some(TrackCategory::Japanese);
     }
-    if mandarin && !japanese && !korean && !opm && !uncategorized && !regional_keyword && !ph_regional
+    if mandarin
+        && !japanese
+        && !korean
+        && !worship
+        && !opm
+        && !uncategorized
+        && !regional_keyword
+        && !ph_regional
     {
         return Some(TrackCategory::Mandarin);
     }
@@ -318,6 +344,7 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
         && !opm
         && !japanese
         && !mandarin
+        && !worship
         && !regional_keyword
         && !ph_regional
         && decade.is_none()
@@ -325,10 +352,14 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
     {
         return Some(TrackCategory::Uncategorized);
     }
+    if worship && !japanese && !mandarin && !uncategorized {
+        return Some(TrackCategory::Worship);
+    }
     if (ph_regional || (opm && regional_keyword))
         && !japanese
         && !mandarin
         && !korean
+        && !worship
         && !uncategorized
     {
         return Some(TrackCategory::OpmRegional);
@@ -337,6 +368,7 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
         && !opm
         && !japanese
         && !mandarin
+        && !worship
         && !regional_keyword
         && !ph_regional
         && decade.is_none()
@@ -344,7 +376,14 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
     {
         return Some(TrackCategory::Uncategorized);
     }
-    if !japanese && !mandarin && !uncategorized && !regional_keyword && !ph_regional && !(korean && opm) {
+    if !japanese
+        && !mandarin
+        && !worship
+        && !uncategorized
+        && !regional_keyword
+        && !ph_regional
+        && !(korean && opm)
+    {
         if let (Some(d), Some(t)) = (decade, tempo) {
             return Some(TrackCategory::Decade {
                 opm,
@@ -459,8 +498,13 @@ mod tests {
         );
         assert_eq!(TrackCategory::Japanese.relative_dir(), "Japanese");
         assert_eq!(TrackCategory::Mandarin.relative_dir(), "Mandarin");
+        assert_eq!(TrackCategory::Worship.relative_dir(), "Worship");
+        assert_eq!(
+            TrackCategory::from_relative_dir("worship"),
+            Some(TrackCategory::Worship)
+        );
         assert_eq!(TrackCategory::Uncategorized.relative_dir(), "Uncategorized");
-        assert_eq!(TrackCategory::all_canonical_dirs().len(), 60);
+        assert_eq!(TrackCategory::all_canonical_dirs().len(), 61);
     }
 
     #[test]
@@ -532,6 +576,24 @@ mod tests {
         let (track16, cat16) = parse_inline_category_suffix("Artist - Song : K-pop");
         assert_eq!(track16, "Artist - Song");
         assert_eq!(cat16, Some(TrackCategory::Uncategorized));
+
+        let (track17, cat17) = parse_inline_category_suffix(
+            "Hillsong UNITED - Oceans (Where Feet May Fail) : Worship",
+        );
+        assert_eq!(track17, "Hillsong UNITED - Oceans (Where Feet May Fail)");
+        assert_eq!(cat17, Some(TrackCategory::Worship));
+
+        let (track18, cat18) =
+            parse_inline_category_suffix("Victory Worship - Lilim : OPM, Worship");
+        assert_eq!(track18, "Victory Worship - Lilim");
+        assert_eq!(cat18, Some(TrackCategory::Worship));
+
+        for tag in ["Gospel", "CCM", "Christian", "Praise", "Worship, 2020s, slow"] {
+            let line = format!("CAIN - Egypt : {tag}");
+            let (t, c) = parse_inline_category_suffix(&line);
+            assert_eq!(t, "CAIN - Egypt");
+            assert_eq!(c, Some(TrackCategory::Worship));
+        }
     }
 
     #[test]
@@ -567,6 +629,10 @@ mod tests {
         let (t8, c8) = parse_inline_category_suffix("Artist - Title : OPM, Korean, 2020s, upbeat");
         assert_eq!(t8, "Artist - Title : OPM, Korean, 2020s, upbeat");
         assert_eq!(c8, None);
+
+        let (t9, c9) = parse_inline_category_suffix("Artist - Title : Japanese, Worship");
+        assert_eq!(t9, "Artist - Title : Japanese, Worship");
+        assert_eq!(c9, None);
     }
 
     #[test]

@@ -140,6 +140,7 @@ Use these exact category rules after \` : \`:
 - **Allowed tempo/genre slots** (pick the best single fit): \`slow\` (ballads/chill), \`upbeat\` (pop/rock/midtempo), \`dance\` (dance/retro/new wave/disco), \`frcalt\` (folk rock, country, alternative)
 - **Japanese / Mandarin:** \`Artist - Title : Japanese\` (example: \`YOASOBI - Idol : Japanese\`) or \`Artist - Title : Mandarin\`
 - **Korean / K-pop:** Treat global/Hallyu K-pop and internationally charted or released Korean songs (e.g., BTS, BLACKPINK, NewJeans, PSY, Wonder Girls, English/global singles) like Western/International tracks using \`Artist - Title : <decade>, <tempo>\` (example: \`NewJeans - Super Shy : 2020s, upbeat\`). Put domestic-only Korean tracks (K-ballads, K-indie, trot, K-drama OSTs, non-global releases) in \`Uncategorized\` (\`Artist - Title : Uncategorized\`).
+- **Worship / Gospel / CCM:** Dedicated Praise & Worship, Gospel, and Contemporary Christian Music (Western or OPM — e.g., Hillsong, Elevation Worship, Victory Worship, Don Moen, Chris Tomlin, CAIN) use \`Artist - Title : Worship\` (example: \`Hillsong UNITED - Oceans (Where Feet May Fail) : Worship\`). Mainstream FM inspirational crossovers (e.g., \`Gary Valenciano - Take Me Out of the Dark\`, \`Lauren Daigle - You Say\`) stay in their regular \`<decade>, <tempo>\` or \`OPM, <decade>, <tempo>\` slot.
 - **Fallback:** \`Artist - Title : Uncategorized\` if era/region cannot be determined cleanly
 
 Follow these formatting and matching rules strictly so Poordooytify resolves studio masters cleanly:
@@ -199,6 +200,7 @@ Use these exact category rules after \` : \`:
 - **Allowed tempo/genre slots** (pick the best single fit): \`slow\` (ballads/chill), \`upbeat\` (pop/rock/midtempo), \`dance\` (dance/retro/new wave/disco), \`frcalt\` (folk rock, country, alternative)
 - **Japanese / Mandarin:** \`Artist - Title : Japanese\` (example: \`YOASOBI - Idol : Japanese\`) or \`Artist - Title : Mandarin\`
 - **Korean / K-pop:** Treat global/Hallyu K-pop and internationally charted or released Korean songs (e.g., BTS, BLACKPINK, NewJeans, PSY, Wonder Girls, English/global singles) like Western/International tracks using \`Artist - Title : <decade>, <tempo>\` (example: \`NewJeans - Super Shy : 2020s, upbeat\`). Put domestic-only Korean tracks (K-ballads, K-indie, trot, K-drama OSTs, non-global releases) in \`Uncategorized\` (\`Artist - Title : Uncategorized\`).
+- **Worship / Gospel / CCM:** Dedicated Praise & Worship, Gospel, and Contemporary Christian Music (Western or OPM — e.g., Hillsong, Elevation Worship, Victory Worship, Don Moen, Chris Tomlin, CAIN) use \`Artist - Title : Worship\` (example: \`Hillsong UNITED - Oceans (Where Feet May Fail) : Worship\`). Mainstream FM inspirational crossovers (e.g., \`Gary Valenciano - Take Me Out of the Dark\`, \`Lauren Daigle - You Say\`) stay in their regular \`<decade>, <tempo>\` or \`OPM, <decade>, <tempo>\` slot.
 - **Fallback:** \`Artist - Title : Uncategorized\` if era/region cannot be determined cleanly
 
 Follow these formatting and matching rules strictly so YTM-Deck resolves studio masters cleanly:

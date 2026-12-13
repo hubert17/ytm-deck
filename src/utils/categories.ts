@@ -62,6 +62,7 @@ export const CATEGORY_OPTION_GROUPS: readonly CategoryOptionGroup[] = [
     options: [
       { value: 'Japanese', label: 'Japanese' },
       { value: 'Mandarin', label: 'Mandarin' },
+      { value: 'Worship', label: 'Worship / Gospel' },
       { value: 'Uncategorized', label: 'Uncategorized' },
     ],
   },
@@ -175,6 +176,7 @@ export function parseCategoryTokens(rawTags: string): string | null {
   let japanese = false;
   let mandarin = false;
   let korean = false;
+  let worship = false;
   let uncategorized = false;
   let decade: DecadeMeta | null = null;
   let tempo: TempoMeta | null = null;
@@ -246,6 +248,14 @@ export function parseCategoryTokens(rawTags: string): string | null {
       korean = true;
       continue;
     }
+    if (
+      ['worship', 'gospel', 'christian', 'ccm', 'praise', 'praise & worship', 'praise and worship'].includes(
+        lower
+      )
+    ) {
+      worship = true;
+      continue;
+    }
     if (lower === 'uncategorized') {
       uncategorized = true;
       continue;
@@ -276,10 +286,28 @@ export function parseCategoryTokens(rawTags: string): string | null {
     return null;
   }
 
-  if (japanese && !mandarin && !korean && !opm && !uncategorized && !regionalKeyword && !phRegional) {
+  if (
+    japanese &&
+    !mandarin &&
+    !korean &&
+    !worship &&
+    !opm &&
+    !uncategorized &&
+    !regionalKeyword &&
+    !phRegional
+  ) {
     return 'Japanese';
   }
-  if (mandarin && !japanese && !korean && !opm && !uncategorized && !regionalKeyword && !phRegional) {
+  if (
+    mandarin &&
+    !japanese &&
+    !korean &&
+    !worship &&
+    !opm &&
+    !uncategorized &&
+    !regionalKeyword &&
+    !phRegional
+  ) {
     return 'Mandarin';
   }
   if (
@@ -287,6 +315,7 @@ export function parseCategoryTokens(rawTags: string): string | null {
     !opm &&
     !japanese &&
     !mandarin &&
+    !worship &&
     !regionalKeyword &&
     !phRegional &&
     !decade &&
@@ -294,7 +323,17 @@ export function parseCategoryTokens(rawTags: string): string | null {
   ) {
     return 'Uncategorized';
   }
-  if ((phRegional || (opm && regionalKeyword)) && !japanese && !mandarin && !korean && !uncategorized) {
+  if (worship && !japanese && !mandarin && !uncategorized) {
+    return 'Worship';
+  }
+  if (
+    (phRegional || (opm && regionalKeyword)) &&
+    !japanese &&
+    !mandarin &&
+    !korean &&
+    !worship &&
+    !uncategorized
+  ) {
     return 'OPM/Regional';
   }
   if (
@@ -302,6 +341,7 @@ export function parseCategoryTokens(rawTags: string): string | null {
     !opm &&
     !japanese &&
     !mandarin &&
+    !worship &&
     !regionalKeyword &&
     !phRegional &&
     !decade &&
@@ -312,6 +352,7 @@ export function parseCategoryTokens(rawTags: string): string | null {
   if (
     !japanese &&
     !mandarin &&
+    !worship &&
     !uncategorized &&
     !regionalKeyword &&
     !phRegional &&
@@ -389,7 +430,7 @@ export function resolveEffectiveCategory(
 export function formatCategoryLabel(relDir: string | null | undefined): string {
   const norm = normalizeCanonicalCategory(relDir);
   if (!norm) return 'Uncategorized';
-  if (norm === 'Japanese' || norm === 'Mandarin' || norm === 'Uncategorized') {
+  if (norm === 'Japanese' || norm === 'Mandarin' || norm === 'Worship' || norm === 'Uncategorized') {
     return norm;
   }
   if (norm === 'OPM/Regional') return 'OPM · Regional';

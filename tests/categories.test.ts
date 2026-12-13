@@ -9,9 +9,9 @@ import {
   resolveEffectiveCategory,
 } from '../src/utils/categories.ts';
 
-test('CATEGORY_OPTION_GROUPS covers 60 canonical directories with OPM/Regional and frcalt', () => {
+test('CATEGORY_OPTION_GROUPS covers 61 canonical directories with Worship, OPM/Regional, and frcalt', () => {
   const allValues = CATEGORY_OPTION_GROUPS.flatMap((g) => g.options.map((o) => o.value));
-  assert.equal(allValues.length, 60);
+  assert.equal(allValues.length, 61);
   assert.ok(allValues.includes('1960s/Platinum_slow'));
   assert.ok(allValues.includes('1980s/Silver_dance'));
   assert.ok(allValues.includes('1990s/Bronze_frcalt'));
@@ -20,6 +20,7 @@ test('CATEGORY_OPTION_GROUPS covers 60 canonical directories with OPM/Regional a
   assert.ok(allValues.includes('OPM/Regional'));
   assert.ok(allValues.includes('Japanese'));
   assert.ok(allValues.includes('Mandarin'));
+  assert.ok(allValues.includes('Worship'));
   assert.ok(allValues.includes('Uncategorized'));
   assert.equal(allValues.some((v) => v.includes('frc_alt')), false);
 });
@@ -88,6 +89,29 @@ test('parseInlineCategorySuffix mirrors Rust parser and preserves colons in titl
     trackText: 'Artist - Title : Japanese, K-pop',
     category: null,
   });
+  assert.deepEqual(
+    parseInlineCategorySuffix('Hillsong UNITED - Oceans (Where Feet May Fail) : Worship'),
+    {
+      trackText: 'Hillsong UNITED - Oceans (Where Feet May Fail)',
+      category: 'Worship',
+    }
+  );
+  assert.deepEqual(parseInlineCategorySuffix('Victory Worship - Lilim : OPM, Worship'), {
+    trackText: 'Victory Worship - Lilim',
+    category: 'Worship',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('CAIN - Egypt : Gospel'), {
+    trackText: 'CAIN - Egypt',
+    category: 'Worship',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Chris Tomlin - How Great Is Our God : CCM'), {
+    trackText: 'Chris Tomlin - How Great Is Our God',
+    category: 'Worship',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Artist - Title : Japanese, Worship'), {
+    trackText: 'Artist - Title : Japanese, Worship',
+    category: null,
+  });
   assert.deepEqual(parseInlineCategorySuffix('Artist - Song: Part 2'), {
     trackText: 'Artist - Song: Part 2',
     category: null,
@@ -114,9 +138,11 @@ test('detectCategoryFromScript and resolveEffectiveCategory follow expected prec
 test('formatCategoryLabel and normalizeCanonicalCategory format cleanly', () => {
   assert.equal(normalizeCanonicalCategory('opm/1980s/silver_frcalt'), 'OPM/1980s/Silver_frcalt');
   assert.equal(normalizeCanonicalCategory('opm/regional'), 'OPM/Regional');
+  assert.equal(normalizeCanonicalCategory('worship'), 'Worship');
   assert.equal(normalizeCanonicalCategory('../etc'), null);
   assert.equal(formatCategoryLabel('1980s/Silver_slow'), '1980s · Silver Slow');
   assert.equal(formatCategoryLabel('OPM/1990s/Bronze_frcalt'), 'OPM 1990s · Bronze FRC/Alt');
   assert.equal(formatCategoryLabel('OPM/Regional'), 'OPM · Regional');
+  assert.equal(formatCategoryLabel('Worship'), 'Worship');
   assert.equal(formatCategoryLabel('Japanese'), 'Japanese');
 });
