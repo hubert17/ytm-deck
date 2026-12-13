@@ -1,5 +1,9 @@
 use crate::download_tools::{DownloadToolsManager, ResolvedToolPaths};
 use chrono::Utc;
+use lofty::config::{ParseOptions, WriteOptions};
+use lofty::file::AudioFile;
+use lofty::ogg::OpusFile;
+use lofty::tag::Accessor;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -850,7 +854,6 @@ async fn run_batch_task(
                         {
                             let opus_path = target_dir.join(format!("{stem}.opus"));
                             normalize_non_atv_opus_metadata(
-                                &tools_clone.ffmpeg_dir,
                                 &opus_path,
                                 &tr_in.artist,
                                 &tr_in.title,
@@ -1397,90 +1400,50 @@ fn cleanup_partial_files(target_dir: &Path, stem: &str) {
     }
 }
 
-async fn normalize_non_atv_opus_metadata(
-    ffmpeg_dir: &Path,
+pub(crate) fn rewrite_non_atv_opus_metadata_sync(
     opus_path: &Path,
     clean_artist: &str,
     clean_title: &str,
-) {
+) -> Result<(), String> {
     if !opus_path.is_file() {
-        return;
-    }
-    let ffmpeg_bin = {
-        #[cfg(target_os = "windows")]
-        {
-            ffmpeg_dir.join("ffmpeg.exe")
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            ffmpeg_dir.join("ffmpeg")
-        }
-    };
-    if !ffmpeg_bin.is_file() {
-        return;
+        return Ok(());
     }
     let artist = clean_artist.trim();
     let title = clean_title.trim();
     if artist.is_empty() || title.is_empty() {
-        return;
+        return Ok(());
     }
 
-    let tmp_path = opus_path.with_file_name(format!(
-        ".ytm-meta-{}.opus",
-        Uuid::new_v4()
-    ));
+    let mut file = std::fs::File::open(opus_path)
+        .map_err(|e| format!("Failed to open Opus file for metadata read: {e}"))?;
+    let mut opus = OpusFile::read_from(&mut file, ParseOptions::new().read_properties(false))
+        .map_err(|e| format!("Failed to parse Opus VorbisComments: {e}"))?;
+    drop(file);
 
-    let mut cmd = Command::new(&ffmpeg_bin);
-    cmd.args([
-        "-y",
-        "-loglevel",
-        "error",
-        "-i",
-    ])
-    .arg(opus_path)
-    .args([
-        "-map",
-        "0",
-        "-c",
-        "copy",
-        "-metadata",
-        &format!("title={title}"),
-        "-metadata",
-        &format!("artist={artist}"),
-        "-metadata",
-        &format!("album_artist={artist}"),
-        "-metadata",
-        "album=",
-    ])
-    .arg(&tmp_path)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    let tag = opus.vorbis_comments_mut();
+    tag.set_title(title.to_string());
+    tag.set_artist(artist.to_string());
+    let _ = tag.remove("ALBUMARTIST").count();
+    let _ = tag.remove("ALBUM_ARTIST").count();
+    let _ = tag.remove("ALBUM").count();
+    tag.insert("ALBUMARTIST".to_string(), artist.to_string());
 
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    opus.save_to_path(opus_path, WriteOptions::default())
+        .map_err(|e| format!("Failed to save Opus VorbisComments: {e}"))
+}
 
-    let ok = cmd
-        .status()
-        .await
-        .is_ok_and(|s| s.success())
-        && tokio::fs::metadata(&tmp_path)
-            .await
-            .is_ok_and(|m| m.len() > 0);
-
-    if ok {
-        if tokio::fs::rename(&tmp_path, opus_path).await.is_err() {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = tokio::fs::remove_file(opus_path).await;
-                let _ = tokio::fs::rename(&tmp_path, opus_path).await;
-            }
-        }
-    }
-    let _ = tokio::fs::remove_file(&tmp_path).await;
+async fn normalize_non_atv_opus_metadata(
+    opus_path: &Path,
+    clean_artist: &str,
+    clean_title: &str,
+) {
+    let path = opus_path.to_path_buf();
+    let artist = clean_artist.to_string();
+    let title = clean_title.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        rewrite_non_atv_opus_metadata_sync(&path, &artist, &title)
+    })
+    .await;
 }
 
 pub(crate) fn build_ytdlp_args(
@@ -1755,6 +1718,114 @@ mod tests {
         assert!(err.contains("No downloadable files"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn build_minimal_ogg_page(
+        serial: u32,
+        seq: u32,
+        header_type: u8,
+        granule: u64,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut segments = Vec::new();
+        let mut remaining = payload.len();
+        while remaining >= 255 {
+            segments.push(255u8);
+            remaining -= 255;
+        }
+        segments.push(remaining as u8);
+
+        let mut page = Vec::with_capacity(27 + segments.len() + payload.len());
+        page.extend_from_slice(b"OggS");
+        page.push(0); // version
+        page.push(header_type);
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+        page.push(segments.len() as u8);
+        page.extend_from_slice(&segments);
+        page.extend_from_slice(payload);
+
+        // Ogg CRC32 (poly 0x04C11DB7, MSB-first, init 0, no final xor)
+        let mut crc: u32 = 0;
+        for &b in &page {
+            crc ^= (b as u32) << 24;
+            for _ in 0..8 {
+                if (crc & 0x8000_0000) != 0 {
+                    crc = (crc << 1) ^ 0x04C1_1DB7;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    #[test]
+    fn rewrite_non_atv_opus_metadata_cleans_tags_and_preserves_cover_art() {
+        use lofty::ogg::{OggPictureStorage, OpusFile};
+        use lofty::picture::{MimeType, Picture, PictureInformation, PictureType};
+
+        let temp_path = std::env::temp_dir().join(format!("ytm-deck-opus-meta-{}.opus", Uuid::new_v4()));
+
+        // Minimal valid 3-page Ogg/Opus stream (OpusHead, OpusTags, 1 silence packet)
+        let mut opus_head = Vec::new();
+        opus_head.extend_from_slice(b"OpusHead");
+        opus_head.push(1); // version
+        opus_head.push(2); // channels
+        opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+        opus_head.extend_from_slice(&48000u32.to_le_bytes()); // sample rate
+        opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+        opus_head.push(0); // mapping family
+
+        let mut opus_tags = Vec::new();
+        opus_tags.extend_from_slice(b"OpusTags");
+        opus_tags.extend_from_slice(&4u32.to_le_bytes());
+        opus_tags.extend_from_slice(b"test");
+        opus_tags.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&build_minimal_ogg_page(1, 0, 0x02, 0, &opus_head));
+        stream.extend_from_slice(&build_minimal_ogg_page(1, 1, 0x00, 0, &opus_tags));
+        stream.extend_from_slice(&build_minimal_ogg_page(1, 2, 0x04, 960, &[0xF8, 0xFF, 0xFE]));
+        std::fs::write(&temp_path, &stream).unwrap();
+
+        let cover_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9];
+        {
+            let mut f = std::fs::File::open(&temp_path).unwrap();
+            let mut opus = OpusFile::read_from(&mut f, ParseOptions::new().read_properties(false)).unwrap();
+            drop(f);
+            let vc = opus.vorbis_comments_mut();
+            vc.set_title("Side A - Forevermore (Lyrics)".to_string());
+            vc.set_artist("Pinoy Hits".to_string());
+            vc.set_album("YouTube Junk".to_string());
+            vc.insert("ALBUM_ARTIST".to_string(), "Pinoy Hits".to_string());
+            let pic = Picture::unchecked(cover_bytes.clone())
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Jpeg)
+                .build();
+            let _ = vc.insert_picture(pic, Some(PictureInformation::default()));
+            opus.save_to_path(&temp_path, WriteOptions::default()).unwrap();
+        }
+
+        rewrite_non_atv_opus_metadata_sync(&temp_path, "Side A", "Forevermore (Acoustic)").unwrap();
+
+        {
+            let mut f = std::fs::File::open(&temp_path).unwrap();
+            let opus = OpusFile::read_from(&mut f, ParseOptions::new().read_properties(false)).unwrap();
+            let vc = opus.vorbis_comments();
+            assert_eq!(vc.title().as_deref(), Some("Forevermore (Acoustic)"));
+            assert_eq!(vc.artist().as_deref(), Some("Side A"));
+            assert_eq!(vc.get("ALBUMARTIST"), Some("Side A"));
+            assert_eq!(vc.get("ALBUM_ARTIST"), None);
+            assert_eq!(vc.album(), None);
+            assert_eq!(vc.pictures().len(), 1);
+            assert_eq!(vc.pictures()[0].0.data(), cover_bytes.as_slice());
+        }
+
+        let _ = std::fs::remove_file(&temp_path);
     }
 }
 

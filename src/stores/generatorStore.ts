@@ -16,6 +16,7 @@ import { useAuthStore } from './authStore.ts';
 import { useDownloadStore } from './downloadStore.ts';
 import { isPoordooytifyPlugin, pluginUsername } from '@/utils/clientContext.ts';
 import { resolveEffectiveCategory } from '@/utils/categories.ts';
+import { buildNonAtvCleanTitle } from '@/utils/parserPreview.ts';
 
 export const useGeneratorStore = defineStore('generator', () => {
   const mode = ref<'new' | 'append'>('new');
@@ -574,7 +575,9 @@ export const useGeneratorStore = defineStore('generator', () => {
           const isAtv = r.selected!.musicVideoType === 'MUSIC_VIDEO_TYPE_ATV';
           return {
             videoId: r.selected!.videoId,
-            title: isAtv ? r.selected!.title : r.title || r.selected!.title,
+            title: isAtv
+              ? r.selected!.title
+              : buildNonAtvCleanTitle(r.title, r.selected!.title, r.artist),
             artist: isAtv ? r.selected!.artists[0] ?? r.artist : r.artist || r.selected!.artists[0],
             album: isAtv ? r.selected!.album : null,
             durationSec: r.selected!.durationSec,

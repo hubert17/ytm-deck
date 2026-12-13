@@ -106,3 +106,77 @@ export function formatDuration(seconds: number | null | undefined): string {
   const s = Math.floor(seconds % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
 }
+
+const MUSICAL_MODIFIERS: ReadonlyArray<{ label: string; re: RegExp }> = [
+  { label: 'Acoustic', re: /\bacoustic\b/i },
+  { label: 'Live', re: /\blive\b/i },
+  { label: 'Unplugged', re: /\bunplugged\b/i },
+  { label: 'Remix', re: /\bremix\b/i },
+  { label: 'Instrumental', re: /\binstrumental\b/i },
+  { label: 'Piano', re: /\bpiano\b/i },
+  { label: 'Orchestral', re: /\borchestral\b/i },
+  { label: 'A Cappella', re: /\ba\s*capp?ella\b/i },
+  { label: 'Cover', re: /\bcover\b/i },
+  { label: 'Demo', re: /\bdemo\b/i },
+  { label: 'Radio Edit', re: /\bradio\s+edit\b/i },
+  { label: 'Extended', re: /\bextended\b/i },
+];
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasLiveModifier(text: string): boolean {
+  const withoutJunk = text.replace(/\blive\s+(?:lyrics?|wallpaper)\b/gi, ' ');
+  return /\blive\b/i.test(withoutJunk);
+}
+
+/**
+ * Clean a non-ATV (MV/Lyrics/UGC) track title using the user's base title while
+ * preserving musical modifiers (Acoustic, Live, Remix, etc.) present in either
+ * the user's title or the selected video title, without duplicating modifiers or
+ * carrying over YouTube upload junk (Lyrics, Official Video, HD, @Channel, etc.).
+ */
+export function buildNonAtvCleanTitle(
+  baseTitle: string,
+  selectedTitle?: string | null,
+  baseArtist?: string | null
+): string {
+  const base = baseTitle.trim() || (selectedTitle ?? '').trim();
+  const rawSelected = (selectedTitle ?? '').trim();
+  if (!base || !rawSelected) {
+    return base;
+  }
+
+  let remainder = rawSelected;
+  const artist = (baseArtist ?? '').trim();
+  if (artist) {
+    remainder = remainder.replace(new RegExp(escapeRegExp(artist), 'gi'), ' ');
+  }
+  remainder = remainder.replace(new RegExp(escapeRegExp(base), 'gi'), ' ');
+
+  const parenChunks = Array.from(rawSelected.matchAll(/[\(\[]([^\)\]]+)[\)\]]/g))
+    .map((m) => m[1])
+    .join(' ');
+  const candidateText = `${remainder} ${parenChunks}`.trim();
+  if (!candidateText) {
+    return base;
+  }
+
+  const matched: string[] = [];
+  for (const mod of MUSICAL_MODIFIERS) {
+    if (mod.re.test(base)) {
+      continue;
+    }
+    const found =
+      mod.label === 'Live' ? hasLiveModifier(candidateText) : mod.re.test(candidateText);
+    if (found) {
+      matched.push(mod.label);
+    }
+  }
+
+  if (matched.length === 0) {
+    return base;
+  }
+  return `${base} (${matched.join(', ')})`;
+}

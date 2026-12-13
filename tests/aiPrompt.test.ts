@@ -43,6 +43,8 @@ test('buildAiPlaylistPrompt returns clean chat-ready prompt without YAML frontma
   assert.match(prompt, /Missing Filemon - Sinesine : OPM, Regional/);
   assert.match(prompt, /Korean \/ K-pop/);
   assert.match(prompt, /NewJeans - Super Shy : 2020s, upbeat/);
+  assert.match(prompt, /Verify silently before outputting/);
+  assert.match(prompt, /Never output draft\/partial code blocks/);
   assert.match(prompt, /frcalt/);
   assert.match(prompt, /Generate the songlist now/);
   assert.match(prompt, /\(Live\)/);
