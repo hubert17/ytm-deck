@@ -36,7 +36,10 @@ test('buildAiPlaylistPrompt returns clean chat-ready prompt without YAML frontma
   assert.match(prompt, /"Generate the songlist now \(go with your current plan as-is\)"/);
   assert.match(prompt, /"Ask one more quick refinement round"/);
   assert.match(prompt, /## Step 3: Generate the YTM-Deck Song List/);
-  assert.match(prompt, /Artist - Title/);
+  assert.match(prompt, /Artist - Title : <category>/);
+  assert.match(prompt, /James Ingram - Just Once : 1980s, slow/);
+  assert.match(prompt, /Ric Segreto - Don't Know What To Do : OPM, 1980s, slow/);
+  assert.match(prompt, /frcalt/);
   assert.match(prompt, /Generate the songlist now/);
   assert.match(prompt, /\(Live\)/);
   assert.match(prompt, /\(Acoustic\)/);
@@ -108,7 +111,7 @@ test('extractExistingTracks strips comments/prefixes, deduplicates case-insensit
     '# Comment line',
     '// Another comment',
     '',
-    '1. Daft Punk - Instant Crush',
+    '1. Daft Punk - Instant Crush : 2010s, dance',
     '2) Fleetwood Mac - Dreams',
     '- Blink-182 - All the Small Things',
     '• daft punk - instant crush',
@@ -117,7 +120,7 @@ test('extractExistingTracks strips comments/prefixes, deduplicates case-insensit
 
   const extracted = extractExistingTracks(rawLines);
   assert.deepEqual(extracted, [
-    'Daft Punk - Instant Crush',
+    'Daft Punk - Instant Crush : 2010s, dance',
     'Fleetwood Mac - Dreams',
     'Blink-182 - All the Small Things',
     'Radiohead - Weird Fishes/Arpeggi',

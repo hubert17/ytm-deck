@@ -96,3 +96,12 @@ export function joinPreviewPath(baseDir: string, playlistName: string): string {
   const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
   return `${base}${sep}${segment}`;
 }
+
+export function joinPlaylistM3u8PreviewPath(baseDir: string, playlistName: string): string {
+  const base = baseDir.trim().replace(/[\\/]+$/, '');
+  const segment = sanitizeFolderSegment(playlistName || 'YTM-Deck Downloads');
+  const m3u = `${segment}.m3u8`;
+  if (!base) return m3u;
+  const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
+  return `${base}${sep}${m3u}`;
+}

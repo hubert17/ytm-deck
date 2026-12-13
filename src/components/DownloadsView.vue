@@ -31,6 +31,7 @@ import {
   type DownloadTrackStatus,
 } from '@/services/platform.ts';
 import { isPoordooytifyPlugin, pluginUsername, stripOwnerSuffix } from '@/utils/clientContext.ts';
+import { formatCategoryLabel } from '@/utils/categories.ts';
 
 const emit = defineEmits<{
   (e: 'navigateGenerator'): void;
@@ -152,11 +153,11 @@ function batchStatusLabel(status: DownloadBatchStatus): string {
   }
 }
 
-function batchBadgeTone(status: DownloadBatchStatus): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+function batchBadgeTone(status: DownloadBatchStatus): 'neutral' | 'info' | 'accent' | 'success' | 'warning' | 'danger' {
   switch (status) {
     case 'preparingTools':
     case 'running':
-      return 'accent';
+      return 'info';
     case 'completed':
       return 'success';
     case 'completedWithErrors':
@@ -186,13 +187,13 @@ function trackStatusLabel(status: DownloadTrackStatus): string {
   }
 }
 
-function trackBadgeTone(status: DownloadTrackStatus): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+function trackBadgeTone(status: DownloadTrackStatus): 'neutral' | 'info' | 'accent' | 'success' | 'warning' | 'danger' {
   switch (status) {
     case 'queued':
       return 'neutral';
     case 'downloading':
     case 'postProcessing':
-      return 'accent';
+      return 'info';
     case 'completed':
       return 'success';
     case 'skippedExisting':
@@ -396,7 +397,7 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
                   <XCircle v-else class="h-3 w-3" />
                   {{ batchStatusLabel(batch.status) }}
                 </Badge>
-                <Badge v-if="activeTrackCount(batch) > 0" tone="accent">
+                <Badge v-if="activeTrackCount(batch) > 0" tone="info">
                   {{ activeTrackCount(batch) }} syncing now
                 </Badge>
                 <Badge tone="neutral">
@@ -475,7 +476,7 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
           <Progress
             :value="batchProgressCount(batch)"
             :max="Math.max(1, batch.totalTracks)"
-            :tone="batch.status === 'completed' ? 'success' : 'primary'"
+            :tone="batch.status === 'completed' ? 'success' : 'info'"
           />
 
           <div
@@ -541,6 +542,12 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="font-medium truncate">{{ tr.title }}</span>
                     <span class="text-[var(--muted-foreground)]">by {{ tr.artist }}</span>
+                    <Badge v-if="tr.category" tone="neutral">
+                      {{ formatCategoryLabel(tr.category) }}
+                    </Badge>
+                    <Badge v-if="tr.promotedFrom" tone="accent" :title="`Moved from ${tr.promotedFrom}`">
+                      Moved from Uncategorized
+                    </Badge>
                   </div>
                   <div v-if="tr.filename" class="font-mono text-[11px] text-[var(--muted-foreground)] truncate">
                     {{ tr.filename }}

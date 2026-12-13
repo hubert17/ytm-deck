@@ -110,6 +110,18 @@ fn split_artist_title(cleaned: &str) -> Option<(String, String)> {
     None
 }
 
+pub fn compute_track_dedup_key(artist: &str, title: &str) -> String {
+    let norm_artist = crate::matcher::normalize_for_similarity(artist, false);
+    let norm_title = crate::matcher::normalize_for_similarity(title, true);
+    let mut mods: Vec<String> = extract_allowed_modifiers(title).into_iter().collect();
+    mods.sort();
+    if mods.is_empty() {
+        format!("{norm_artist}|{norm_title}")
+    } else {
+        format!("{norm_artist}|{norm_title}|{}", mods.join(","))
+    }
+}
+
 pub fn parse_single_line(line_number: usize, raw: &str) -> Option<ParsedTrackLine> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
@@ -122,9 +134,11 @@ pub fn parse_single_line(line_number: usize, raw: &str) -> Option<ParsedTrackLin
         return None;
     }
 
-    let allowed_modifiers = extract_allowed_modifiers(&cleaned);
+    let (track_part, parsed_category) = crate::category::parse_inline_category_suffix(&cleaned);
+    let category = parsed_category.map(|c| c.relative_dir());
+    let allowed_modifiers = extract_allowed_modifiers(track_part);
 
-    match split_artist_title(&cleaned) {
+    match split_artist_title(track_part) {
         Some((artist, title)) => {
             let normalized_key = normalize_token_key(&artist, &title);
             Some(ParsedTrackLine {
@@ -136,17 +150,19 @@ pub fn parse_single_line(line_number: usize, raw: &str) -> Option<ParsedTrackLin
                 allowed_modifiers,
                 is_input_duplicate: false,
                 warning: None,
+                category,
             })
         }
         None => Some(ParsedTrackLine {
             line_number,
             raw: cleaned.clone(),
             artist: String::new(),
-            title: cleaned.clone(),
-            normalized_key: normalize_token_key("", &cleaned),
+            title: track_part.to_string(),
+            normalized_key: normalize_token_key("", track_part),
             allowed_modifiers,
             is_input_duplicate: false,
             warning: Some("Missing 'Artist - Title' separator".to_string()),
+            category,
         }),
     }
 }
@@ -211,5 +227,40 @@ Daft Punk - Instant Crush
         assert!(rows[0].allowed_modifiers.contains("live"));
         assert!(rows[0].allowed_modifiers.contains("unplugged"));
         assert!(rows[1].warning.is_some());
+    }
+
+    #[test]
+    fn parses_inline_category_tags_without_breaking_normalized_key_or_colons() {
+        let tagged = parse_single_line(1, "James Ingram - Just Once : 1980s, slow").unwrap();
+        let plain = parse_single_line(2, "James Ingram - Just Once").unwrap();
+        assert_eq!(tagged.artist, "James Ingram");
+        assert_eq!(tagged.title, "Just Once");
+        assert_eq!(tagged.normalized_key, plain.normalized_key);
+        assert_eq!(tagged.category.as_deref(), Some("1980s/Silver_slow"));
+
+        let opm = parse_single_line(3, "Ric Segreto - Don't Know What To Do : OPM, 1980s, slow").unwrap();
+        assert_eq!(opm.artist, "Ric Segreto");
+        assert_eq!(opm.title, "Don't Know What To Do");
+        assert_eq!(opm.category.as_deref(), Some("OPM/1980s/Silver_slow"));
+
+        let colon_title = parse_single_line(4, "Daft Punk - Tron Legacy: End Titles").unwrap();
+        assert_eq!(colon_title.title, "Tron Legacy: End Titles");
+        assert_eq!(colon_title.category, None);
+    }
+
+    #[test]
+    fn compute_track_dedup_key_merges_remasters_and_separates_live_versions() {
+        assert_eq!(
+            compute_track_dedup_key("Fleetwood Mac", "Dreams"),
+            compute_track_dedup_key("Fleetwood Mac", "Dreams (2004 Remaster)")
+        );
+        assert_ne!(
+            compute_track_dedup_key("Fleetwood Mac", "Dreams"),
+            compute_track_dedup_key("Fleetwood Mac", "Dreams (Live)")
+        );
+        assert_ne!(
+            compute_track_dedup_key("Nirvana", "About a Girl (Live)"),
+            compute_track_dedup_key("Nirvana", "About a Girl (Acoustic)")
+        );
     }
 }

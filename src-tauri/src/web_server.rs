@@ -30,7 +30,7 @@ use ytm_deck_core::models::{
     AppSettings, DraftPlaylist, PlaylistPrivacy, PublishRequest, ResolveRequest,
     StartDownloadRequest,
 };
-use ytm_deck_core::resolve_single_line;
+use ytm_deck_core::{find_video_alternatives, resolve_single_line};
 
 pub(crate) const DEFAULT_WEB_PORT: u16 = 48220;
 const SESSION_COOKIE_NAME: &str = "ytmdeck_session";
@@ -623,6 +623,10 @@ fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
         .route("/api/auth/google/disconnect", post(api_google_disconnect))
         .route("/api/resolve", post(api_resolve))
         .route("/api/resolve/line", post(api_resolve_line))
+        .route(
+            "/api/resolve/video-alternatives",
+            post(api_find_video_alternatives),
+        )
         .route("/api/publish", post(api_publish))
         .route("/api/publish/resume/{run_id}", post(api_publish_resume))
         .route("/api/jobs/{job_id}/events", get(api_job_events))
@@ -1021,6 +1025,25 @@ async fn api_resolve_line(
     Json(row).into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FindVideoAlternativesBody {
+    raw_line: String,
+}
+
+async fn api_find_video_alternatives(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Json(body): Json<FindVideoAlternativesBody>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let alts = find_video_alternatives(&body.raw_line, &app_state.innertube).await;
+    Json(alts).into_response()
+}
+
 async fn api_publish(
     State(st): State<WebRouterState>,
     headers: HeaderMap,
@@ -1395,6 +1418,7 @@ async fn api_start_playlist_download(
         append_mode: false,
         replace_existing: false,
         owner_username: None,
+        default_category: None,
         tracks: crate::playlist_items_to_download_inputs(items),
     };
     match app_state.downloader.start_batch(req, true) {
@@ -1501,9 +1525,9 @@ async fn api_download_batch_archive(
     }
 
     let app_state = st.app.state::<AppState>();
-    let (playlist_name, target_dir) =
+    let (playlist_name, m3u8_path, base_dir) =
         match app_state.downloader.resolve_batch_archive_target(&batch_id) {
-            Ok(pair) => pair,
+            Ok(tuple) => tuple,
             Err((code, msg)) => {
                 let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
                 return (status, Json(serde_json::json!({ "error": msg }))).into_response();
@@ -1511,7 +1535,7 @@ async fn api_download_batch_archive(
         };
 
     let built = tokio::task::spawn_blocking(move || {
-        crate::downloader::build_playlist_zip_to_temp_file(&playlist_name, &target_dir)
+        crate::downloader::build_playlist_zip_to_temp_file(&playlist_name, &m3u8_path, &base_dir)
     })
     .await;
 

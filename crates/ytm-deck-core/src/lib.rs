@@ -1,3 +1,4 @@
+pub mod category;
 pub mod innertube;
 pub mod m3u;
 pub mod matcher;
@@ -9,14 +10,14 @@ pub mod storage;
 pub mod youtube_api;
 
 use crate::innertube::InnerTubeSearchProvider;
-use crate::matcher::match_track;
+use crate::matcher::{match_track, rank_video_alternatives};
 use crate::models::{
     DraftPlaylist, GoogleAuthStatus, JobEvent, MatchCacheEntry, ParsedTrackLine,
     PendingResumeTrack, PublishRequest, PublishResult, PublishTarget, PublishTrackResult,
     ResolveRequest, ResolveResult, ResolveSummary, ResolvedTrackRow, RowStatus, RunHistoryEntry,
-    SkipReason,
+    SkipReason, TrackCandidate,
 };
-use crate::parser::parse_tracklist;
+use crate::parser::{parse_single_line, parse_tracklist};
 use crate::storage::{now_epoch_secs, AppStorage};
 use crate::youtube_api::{YouTubeApiClient, YouTubeApiError};
 use chrono::Utc;
@@ -127,6 +128,24 @@ fn mark_duplicate_in_playlist(row: &mut ResolvedTrackRow, existing_ids: &HashSet
     }
 }
 
+async fn fetch_video_alts_for_parsed<P: InnerTubeSearchProvider>(
+    line: &ParsedTrackLine,
+    provider: &P,
+    min_before_lyrics_fallback: usize,
+) -> Vec<TrackCandidate> {
+    let base_query = format!("{} {}", line.artist, line.title);
+    let mut raw = provider.search_videos(&base_query).await.unwrap_or_default();
+    let mut ranked = rank_video_alternatives(line, &raw);
+    if ranked.len() < min_before_lyrics_fallback {
+        let lyrics_query = format!("{} {} lyrics", line.artist, line.title);
+        if let Ok(more) = provider.search_videos(&lyrics_query).await {
+            raw.extend(more);
+            ranked = rank_video_alternatives(line, &raw);
+        }
+    }
+    ranked
+}
+
 pub async fn resolve_tracklist_with_events<P, F>(
     job_id: &str,
     req: &ResolveRequest,
@@ -173,8 +192,11 @@ where
     }
 
     let mut cache_hits = 0usize;
+    let mut parsed_by_line: std::collections::HashMap<usize, ParsedTrackLine> =
+        std::collections::HashMap::with_capacity(total);
     let mut prepped: Vec<Prep> = Vec::with_capacity(total);
     for line in parsed_lines {
+        parsed_by_line.insert(line.line_number, line.clone());
         if line.warning.is_some() || line.is_input_duplicate {
             prepped.push(Prep::Ready(match_track(&line, &[])));
             continue;
@@ -197,6 +219,8 @@ where
                     top_rejected: None,
                     included: true,
                     from_cache: true,
+                    category: line.category.clone(),
+                    video_alternatives: vec![],
                 };
                 mark_duplicate_in_playlist(&mut row, &existing_playlist_ids);
                 prepped.push(Prep::Ready(row));
@@ -242,9 +266,20 @@ where
                                 top_rejected: None,
                                 included: false,
                                 from_cache: false,
+                                category: line.category.clone(),
+                                video_alternatives: vec![],
                             }
                         }
                     };
+                    if row.status == RowStatus::Skipped
+                        && !matches!(
+                            row.skip_reason,
+                            Some(SkipReason::MissingSeparator | SkipReason::InputDuplicate)
+                        )
+                    {
+                        row.video_alternatives =
+                            fetch_video_alts_for_parsed(&line, provider, 2).await;
+                    }
                     mark_duplicate_in_playlist(&mut row, existing);
                     row
                 }
@@ -308,6 +343,13 @@ where
                                     row.included = false;
                                     row.skip_message = Some(reason.human_message());
                                     row.skip_reason = Some(reason);
+                                    if row.video_alternatives.is_empty() {
+                                        if let Some(parsed) = parsed_by_line.get(&row.line_number) {
+                                            row.video_alternatives =
+                                                fetch_video_alts_for_parsed(parsed, provider, 2)
+                                                    .await;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -368,7 +410,7 @@ pub async fn resolve_single_line<P: InnerTubeSearchProvider>(
     provider: &P,
     yt: &YouTubeApiClient,
 ) -> ResolvedTrackRow {
-    let Some(parsed) = crate::parser::parse_single_line(line_number, raw_line) else {
+    let Some(parsed) = parse_single_line(line_number, raw_line) else {
         let reason = SkipReason::MissingSeparator;
         return ResolvedTrackRow {
             line_number,
@@ -384,6 +426,8 @@ pub async fn resolve_single_line<P: InnerTubeSearchProvider>(
             top_rejected: None,
             included: false,
             from_cache: false,
+            category: None,
+            video_alternatives: vec![],
         };
     };
 
@@ -410,6 +454,8 @@ pub async fn resolve_single_line<P: InnerTubeSearchProvider>(
                 top_rejected: None,
                 included: false,
                 from_cache: false,
+                category: parsed.category.clone(),
+                video_alternatives: vec![],
             }
         }
     };
@@ -439,7 +485,24 @@ pub async fn resolve_single_line<P: InnerTubeSearchProvider>(
         }
     }
 
+    if row.status == RowStatus::Skipped {
+        row.video_alternatives = fetch_video_alts_for_parsed(&parsed, provider, 2).await;
+    }
+
     row
+}
+
+pub async fn find_video_alternatives<P: InnerTubeSearchProvider>(
+    raw_line: &str,
+    provider: &P,
+) -> Vec<TrackCandidate> {
+    let Some(parsed) = parse_single_line(1, raw_line) else {
+        return Vec::new();
+    };
+    if parsed.warning.is_some() {
+        return Vec::new();
+    }
+    fetch_video_alts_for_parsed(&parsed, provider, 3).await
 }
 
 pub async fn publish_playlist_with_events<F>(
@@ -761,7 +824,13 @@ mod tests {
                 thumbnail_url: None,
                 is_explicit: false,
                 music_video_type: MusicVideoType::Atv,
+                view_count: None,
+                view_count_text: None,
             }])
+        }
+
+        async fn search_videos(&self, _query: &str) -> Result<Vec<RawInnerTubeTrack>, InnerTubeError> {
+            Ok(Vec::new())
         }
     }
 

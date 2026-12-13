@@ -5,11 +5,11 @@ const props = withDefaults(
   defineProps<{
     value: number;
     max?: number;
-    tone?: 'primary' | 'success' | 'warning' | 'danger';
+    tone?: 'primary' | 'info' | 'success' | 'warning' | 'danger';
   }>(),
   {
     max: 100,
-    tone: 'primary',
+    tone: 'info',
   }
 );
 
@@ -20,6 +20,8 @@ const pct = computed(() => {
 
 const fillClass = computed(() => {
   switch (props.tone) {
+    case 'info':
+      return 'bg-[var(--info)]';
     case 'success':
       return 'bg-emerald-500';
     case 'warning':

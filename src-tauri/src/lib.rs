@@ -13,7 +13,7 @@ use ytm_deck_core::models::{
     AppSettings, DownloadBatchSnapshot, DownloadToolsStatus, DownloadTrackInput, DraftPlaylist,
     ExistingLibraryPlaylistCheck, GoogleAuthStatus, JobEvent, PlaylistPrivacy, PublicSettingsView,
     PublishRequest, QuotaSnapshot, ResolveRequest, ResolvedTrackRow, RunHistoryEntry,
-    StartDownloadRequest, YouTubePlaylistItemSummary, YouTubePlaylistSummary,
+    StartDownloadRequest, TrackCandidate, YouTubePlaylistItemSummary, YouTubePlaylistSummary,
 };
 use ytm_deck_core::storage::{default_music_download_dir_fallback, now_epoch_secs, AppStorage};
 use ytm_deck_core::youtube_api::{
@@ -247,6 +247,8 @@ pub(crate) fn playlist_items_to_download_inputs(
                 album: None,
                 duration_sec: None,
                 thumbnail_url: item.thumbnail_url,
+                category: None,
+                music_video_type: None,
             }
         })
         .collect()
@@ -600,6 +602,14 @@ async fn resolve_single_line_cmd(
 }
 
 #[tauri::command]
+async fn find_video_alternatives_cmd(
+    state: tauri::State<'_, AppState>,
+    raw_line: String,
+) -> Result<Vec<TrackCandidate>, String> {
+    Ok(ytm_deck_core::find_video_alternatives(&raw_line, &state.innertube).await)
+}
+
+#[tauri::command]
 fn start_publish_job_cmd(app: AppHandle, request: PublishRequest) -> String {
     spawn_publish_job(app, request)
 }
@@ -865,6 +875,7 @@ async fn start_playlist_download_cmd(
         append_mode: false,
         replace_existing: false,
         owner_username: None,
+        default_category: None,
         tracks,
     };
     state.downloader.start_batch(req, false)
@@ -1093,6 +1104,7 @@ pub fn run() {
             disconnect_google_cmd,
             start_resolve_job_cmd,
             resolve_single_line_cmd,
+            find_video_alternatives_cmd,
             start_publish_job_cmd,
             start_resume_job_cmd,
             list_playlists_cmd,

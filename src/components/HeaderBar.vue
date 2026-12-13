@@ -104,7 +104,7 @@ const webBadgeDotClass = computed(() => {
           <span>Queue</span>
           <span
             v-if="downloadStore.activeBatchCount > 0"
-            class="inline-flex items-center gap-1 rounded-full bg-[var(--primary)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--primary-foreground)]"
+            class="inline-flex items-center gap-1 rounded-full bg-[var(--info)] px-1.5 py-0.2 text-[10px] font-semibold text-white"
           >
             <span class="h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
             {{ downloadStore.activeBatchCount }}
@@ -140,7 +140,7 @@ const webBadgeDotClass = computed(() => {
       <!-- Brand + Primary Tabs -->
       <div class="flex items-center gap-3 md:gap-5 min-w-0">
         <div class="flex items-center gap-2 sm:gap-2.5 shrink-0">
-          <div class="flex h-8 w-8 md:h-9 md:w-9 items-center justify-center rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm">
+          <div class="flex h-8 w-8 md:h-9 md:w-9 items-center justify-center rounded-xl bg-[#e11d48] text-white shadow-sm">
             <Disc3 class="h-4 w-4 md:h-5 md:w-5" />
           </div>
           <div>
@@ -190,7 +190,7 @@ const webBadgeDotClass = computed(() => {
             Poordooytify
             <span
               v-if="downloadStore.activeBatchCount > 0"
-              class="inline-flex items-center gap-1 rounded-full bg-[var(--primary)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--primary-foreground)]"
+              class="inline-flex items-center gap-1 rounded-full bg-[var(--info)] px-1.5 py-0.2 text-[10px] font-semibold text-white"
             >
               <span class="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
               {{ downloadStore.activeBatchCount }}
@@ -329,7 +329,7 @@ const webBadgeDotClass = computed(() => {
           <Download class="h-4 w-4" />
           <span
             v-if="downloadStore.activeBatchCount > 0"
-            class="absolute -right-2.5 -top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--primary)] px-1 text-[9px] font-semibold text-[var(--primary-foreground)]"
+            class="absolute -right-2.5 -top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--info)] px-1 text-[9px] font-semibold text-white"
           >
             {{ downloadStore.activeBatchCount }}
           </span>

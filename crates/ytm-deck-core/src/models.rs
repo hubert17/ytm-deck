@@ -46,6 +46,8 @@ pub struct ParsedTrackLine {
     pub allowed_modifiers: HashSet<String>,
     pub is_input_duplicate: bool,
     pub warning: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -93,6 +95,10 @@ pub struct RawInnerTubeTrack {
     pub thumbnail_url: Option<String>,
     pub is_explicit: bool,
     pub music_video_type: MusicVideoType,
+    #[serde(default)]
+    pub view_count: Option<u64>,
+    #[serde(default)]
+    pub view_count_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +116,10 @@ pub struct TrackCandidate {
     pub is_topic_channel: bool,
     pub auto_generated_verified: Option<bool>,
     pub confidence: f32,
+    #[serde(default)]
+    pub view_count: Option<u64>,
+    #[serde(default)]
+    pub view_count_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +179,10 @@ pub struct RejectedCandidatePreview {
     pub thumbnail_url: Option<String>,
     pub music_video_type: MusicVideoType,
     pub reason: String,
+    #[serde(default)]
+    pub view_count: Option<u64>,
+    #[serde(default)]
+    pub view_count_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +209,10 @@ pub struct ResolvedTrackRow {
     pub top_rejected: Option<RejectedCandidatePreview>,
     pub included: bool,
     pub from_cache: bool,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub video_alternatives: Vec<TrackCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +579,10 @@ pub struct DownloadTrackInput {
     pub duration_sec: Option<u32>,
     #[serde(default)]
     pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub music_video_type: Option<MusicVideoType>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,6 +606,8 @@ pub struct StartDownloadRequest {
     pub replace_existing: bool,
     #[serde(default)]
     pub owner_username: Option<String>,
+    #[serde(default)]
+    pub default_category: Option<String>,
     pub tracks: Vec<DownloadTrackInput>,
 }
 
@@ -623,6 +647,12 @@ pub struct DownloadTrackState {
     pub speed: Option<String>,
     pub eta: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub promoted_from: Option<String>,
+    #[serde(default)]
+    pub music_video_type: Option<MusicVideoType>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

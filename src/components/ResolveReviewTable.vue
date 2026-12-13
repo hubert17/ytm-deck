@@ -7,6 +7,7 @@ import {
   CopyCheck,
   Download,
   ExternalLink,
+  Film,
   FolderOpen,
   Loader2,
   Music2,
@@ -22,8 +23,9 @@ import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
 import { useDownloadStore } from '@/stores/downloadStore.ts';
-import { isDesktopHostRef, openExternalUrl, revealDownloadFolder } from '@/services/platform.ts';
+import { isDesktopHostRef, openExternalUrl, revealDownloadFolder, type ResolvedTrackRow, type TrackCandidate } from '@/services/platform.ts';
 import { isPoordooytifyPlugin, pluginUsername, stripOwnerSuffix } from '@/utils/clientContext.ts';
+import { CATEGORY_OPTION_GROUPS, formatCategoryLabel } from '@/utils/categories.ts';
 import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { estimatePublishQuota, formatDuration } from '@/utils/parserPreview.ts';
 import { useTransientFlag } from '@/utils/useTransientFlag.ts';
@@ -40,7 +42,40 @@ const downloadStore = useDownloadStore();
 type FilterTabKey = 'all' | 'matched' | 'skipped' | 'duplicates';
 
 const filterTab = ref<FilterTabKey>('all');
+const selectedFallbackByLine = ref<Record<number, string>>({});
 const { active: copiedSkipped, trigger: triggerCopiedSkipped } = useTransientFlag(1800);
+
+function getSelectedFallbackId(row: ResolvedTrackRow): string {
+  const saved = selectedFallbackByLine.value[row.lineNumber];
+  const alts = row.videoAlternatives ?? [];
+  if (saved && alts.some((a) => a.videoId === saved)) {
+    return saved;
+  }
+  return alts[0]?.videoId ?? '';
+}
+
+function setSelectedFallbackId(lineNumber: number, videoId: string) {
+  selectedFallbackByLine.value = { ...selectedFallbackByLine.value, [lineNumber]: videoId };
+}
+
+function formatCandidateOptionLabel(cand: TrackCandidate, isPrimary = false): string {
+  const dur = formatDuration(cand.durationSec);
+  if (cand.musicVideoType === 'MUSIC_VIDEO_TYPE_ATV') {
+    const suffix = cand.album || (isPrimary ? 'Primary' : dur);
+    return isPrimary ? `${cand.title} (${suffix})` : `Swap: ${cand.title} (${suffix})`;
+  }
+  const kind = cand.musicVideoType === 'MUSIC_VIDEO_TYPE_OMV' ? 'MV' : 'Lyrics/Video';
+  const views = cand.viewCountText ? ` · ${cand.viewCountText}` : '';
+  return `[${kind}${views}] ${cand.title} (${dur})`;
+}
+
+function candidateTypeLabel(cand: TrackCandidate): string {
+  if (cand.musicVideoType === 'MUSIC_VIDEO_TYPE_ATV') {
+    return isPoordooytifyPlugin ? 'Studio Master' : 'ATV Studio';
+  }
+  const kind = cand.musicVideoType === 'MUSIC_VIDEO_TYPE_OMV' ? 'Music Video' : 'Lyrics / Video';
+  return cand.viewCountText ? `${kind} · ${cand.viewCountText}` : kind;
+}
 
 const filterTabs = computed(() => {
   const tabs: Array<{ key: FilterTabKey; label: string }> = [];
@@ -324,8 +359,14 @@ async function openDownloadedFolder(path: string) {
                 <Badge v-if="row.status === 'duplicateInPlaylist'" tone="warning">
                   Already in Playlist
                 </Badge>
-                <Badge v-else tone="accent">
-                  {{ isPoordooytifyPlugin ? 'Studio Master' : 'ATV Studio' }}
+                <Badge
+                  v-else
+                  :tone="row.selected.musicVideoType === 'MUSIC_VIDEO_TYPE_ATV' ? 'accent' : 'warning'"
+                >
+                  {{ candidateTypeLabel(row.selected) }}
+                </Badge>
+                <Badge tone="neutral">
+                  {{ formatCategoryLabel(gen.getEffectiveRowCategory(row)) }}
                 </Badge>
                 <Badge v-if="!isPoordooytifyPlugin && row.selected.isTopicChannel" tone="neutral">
                   Topic Channel
@@ -355,27 +396,99 @@ async function openDownloadedFolder(path: string) {
         <!-- Right-hand actions -->
         <div class="flex flex-wrap items-center justify-end gap-2 w-full sm:w-auto sm:shrink-0 pl-0">
           <select
+            v-if="row.status === 'matched' && !isPoordooytifyPlugin"
+            :value="gen.getEffectiveRowCategory(row)"
+            aria-label="Track category"
+            class="w-full sm:w-auto sm:max-w-48 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            @change="gen.setRowCategory(row.lineNumber, ($event.target as HTMLSelectElement).value)"
+          >
+            <optgroup v-for="grp in CATEGORY_OPTION_GROUPS" :key="grp.group" :label="grp.group">
+              <option v-for="opt in grp.options" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </optgroup>
+          </select>
+
+          <select
             v-if="row.selected && row.alternatives.length > 0 && row.status !== 'skipped'"
             :value="row.selected.videoId"
             aria-label="Select alternative match"
-            class="w-full sm:w-auto sm:max-w-52 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-sm sm:text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            class="w-full sm:w-auto sm:max-w-56 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-sm sm:text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @change="gen.swapCandidate(row.lineNumber, ($event.target as HTMLSelectElement).value)"
           >
             <option :value="row.selected.videoId">
-              {{ row.selected.title }} ({{ row.selected.album || 'Primary' }})
+              {{ formatCandidateOptionLabel(row.selected, true) }}
             </option>
             <option
               v-for="alt in row.alternatives"
               :key="alt.videoId"
               :value="alt.videoId"
             >
-              Swap: {{ alt.title }} ({{ alt.album || formatDuration(alt.durationSec) }})
+              {{ formatCandidateOptionLabel(alt, false) }}
             </option>
           </select>
 
+          <Button
+            v-if="row.status === 'matched' && !row.videoAlternatives?.length"
+            variant="ghost"
+            size="sm"
+            :disabled="Boolean(gen.loadingVideoAlts[row.lineNumber])"
+            title="Search high-view Music Video or Lyrics alternatives"
+            @click="gen.loadVideoAlternativesForRow(row.lineNumber)"
+          >
+            <Loader2 v-if="gen.loadingVideoAlts[row.lineNumber]" class="h-3.5 w-3.5 animate-spin" />
+            <Film v-else class="h-3.5 w-3.5" />
+            Find MV / Lyrics
+          </Button>
+
+          <Button
+            v-if="row.selected && row.selected.musicVideoType !== 'MUSIC_VIDEO_TYPE_ATV'"
+            variant="ghost"
+            size="icon"
+            class="h-8 w-8"
+            title="Preview on YouTube"
+            @click="openExternalUrl(`https://www.youtube.com/watch?v=${row.selected.videoId}`)"
+          >
+            <ExternalLink class="h-3.5 w-3.5" />
+          </Button>
+
           <template v-if="row.status === 'skipped'">
+            <template v-if="row.videoAlternatives && row.videoAlternatives.length > 0">
+              <select
+                :value="getSelectedFallbackId(row)"
+                aria-label="Select Music Video or Lyrics alternative"
+                class="w-full sm:w-auto sm:max-w-64 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                @change="setSelectedFallbackId(row.lineNumber, ($event.target as HTMLSelectElement).value)"
+              >
+                <option
+                  v-for="cand in row.videoAlternatives"
+                  :key="cand.videoId"
+                  :value="cand.videoId"
+                >
+                  {{ formatCandidateOptionLabel(cand, false) }}
+                </option>
+              </select>
+              <Button
+                variant="ghost"
+                size="icon"
+                class="h-8 w-8"
+                title="Preview selected video on YouTube"
+                @click="openExternalUrl(`https://www.youtube.com/watch?v=${getSelectedFallbackId(row)}`)"
+              >
+                <ExternalLink class="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                class="border-emerald-500/40 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+                @click="gen.acceptSkippedRow(row.lineNumber, getSelectedFallbackId(row))"
+              >
+                <Check class="h-3.5 w-3.5" />
+                Accept
+              </Button>
+            </template>
             <Button
-              v-if="row.selected || row.topRejected"
+              v-else-if="row.selected || row.topRejected"
               variant="outline"
               size="sm"
               class="border-emerald-500/40 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
@@ -566,7 +679,7 @@ async function openDownloadedFolder(path: string) {
         <Progress
           :value="activeDownloadBatch.completedCount + activeDownloadBatch.skippedCount + activeDownloadBatch.failedCount"
           :max="Math.max(1, activeDownloadBatch.totalTracks)"
-          :tone="activeDownloadBatch.status === 'completed' ? 'success' : 'primary'"
+          :tone="activeDownloadBatch.status === 'completed' ? 'success' : 'info'"
         />
       </div>
 

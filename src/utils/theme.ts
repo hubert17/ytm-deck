@@ -19,5 +19,5 @@ export function resolveColorSchemeMeta(pref: ThemePreference): 'light' | 'dark' 
 }
 
 export function resolveThemeColorMeta(isDark: boolean): string {
-  return isDark ? '#0b0d11' : '#e11d48';
+  return isDark ? '#0b0d11' : '#2563eb';
 }

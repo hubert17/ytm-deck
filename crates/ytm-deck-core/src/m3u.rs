@@ -1,10 +1,13 @@
+use crate::category::{resolve_effective_category, TrackCategory};
 use crate::models::{DownloadTrackInput, ExistingLibraryPlaylistCheck};
+use crate::parser::{compute_track_dedup_key, parse_single_line};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
+pub const LIBRARY_INDEX_FILENAME: &str = ".ytm-deck-library.json";
 const MANIFEST_FILENAME: &str = ".ytm-deck-manifest.json";
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -141,8 +144,8 @@ fn count_opus_files_in_dir(dir: &Path) -> usize {
         .count()
 }
 
-/// Inspect whether a playlist already exists for `(playlist_name, owner_username)` under `base_dir`,
-/// returning its track count and the next free `"Name (N)"` suggestion.
+/// Inspect whether a playlist `.m3u8` already exists at root `base_dir` for
+/// `(playlist_name, owner_username)`, returning its track count and next free `"Name (N)"` suggestion.
 pub fn inspect_existing_library_playlist(
     base_dir: &Path,
     playlist_name: &str,
@@ -157,21 +160,30 @@ pub fn inspect_existing_library_playlist(
     };
 
     let effective_name = format_playlist_name_with_owner(&clean_base, owner.as_deref());
-    let target_dir = resolve_confined_playlist_dir(base_dir, &effective_name)?;
+    let m3u_path = base_dir.join(m3u8_filename_for_playlist(&effective_name));
 
-    let (exists, existing_track_count) = if target_dir.is_dir() {
-        let m3u_path = target_dir.join(m3u8_filename_for_playlist(&effective_name));
-        if m3u_path.is_file() {
-            let count = fs::read_to_string(&m3u_path)
-                .map(|raw| parse_existing_m3u8(&raw).len())
-                .unwrap_or(0);
-            (true, count)
-        } else {
-            let opus_count = count_opus_files_in_dir(&target_dir);
-            (opus_count > 0, opus_count)
-        }
+    let (exists, existing_track_count) = if m3u_path.is_file() {
+        let count = fs::read_to_string(&m3u_path)
+            .map(|raw| parse_existing_m3u8(&raw).len())
+            .unwrap_or(0);
+        (true, count)
     } else {
-        (false, 0)
+        // Fallback check for legacy per-playlist subfolder if present
+        let legacy_dir = resolve_confined_playlist_dir(base_dir, &effective_name).ok();
+        if let Some(dir) = legacy_dir.filter(|d| d.is_dir()) {
+            let legacy_m3u = dir.join(m3u8_filename_for_playlist(&effective_name));
+            if legacy_m3u.is_file() {
+                let count = fs::read_to_string(&legacy_m3u)
+                    .map(|raw| parse_existing_m3u8(&raw).len())
+                    .unwrap_or(0);
+                (true, count)
+            } else {
+                let opus_count = count_opus_files_in_dir(&dir);
+                (opus_count > 0, opus_count)
+            }
+        } else {
+            (false, 0)
+        }
     };
 
     let suggested_new_name = if !exists {
@@ -182,16 +194,20 @@ pub fn inspect_existing_library_playlist(
             let candidate_base = format!("{clean_base} ({n})");
             let candidate_effective =
                 format_playlist_name_with_owner(&candidate_base, owner.as_deref());
-            if let Ok(candidate_dir) = resolve_confined_playlist_dir(base_dir, &candidate_effective)
-            {
-                let candidate_m3u =
-                    candidate_dir.join(m3u8_filename_for_playlist(&candidate_effective));
-                let candidate_exists = candidate_dir.is_dir()
-                    && (candidate_m3u.is_file() || count_opus_files_in_dir(&candidate_dir) > 0);
-                if !candidate_exists {
-                    chosen = candidate_base;
-                    break;
-                }
+            let candidate_root_m3u =
+                base_dir.join(m3u8_filename_for_playlist(&candidate_effective));
+            let legacy_exists = resolve_confined_playlist_dir(base_dir, &candidate_effective)
+                .ok()
+                .is_some_and(|d| {
+                    d.is_dir()
+                        && (d
+                            .join(m3u8_filename_for_playlist(&candidate_effective))
+                            .is_file()
+                            || count_opus_files_in_dir(&d) > 0)
+                });
+            if !candidate_root_m3u.is_file() && !legacy_exists {
+                chosen = candidate_base;
+                break;
             }
         }
         chosen
@@ -297,6 +313,541 @@ pub fn ensure_dir_within_base(base_dir: &Path, target: &Path) -> Result<(), Stri
     }
 
     Ok(())
+}
+
+/// Normalize a relative path to forward slashes without leading `./` or `/`.
+pub fn normalize_rel_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let trimmed = replaced.trim_start_matches("./").trim_start_matches('/');
+    trimmed.to_string()
+}
+
+/// Verify that `rel_path` is a safe relative path confined strictly inside `base_dir`
+/// (blocking absolute paths, `..` traversal, and symlink escapes).
+pub fn resolve_confined_file_in_base(base_dir: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let norm = normalize_rel_path(rel_path);
+    if norm.is_empty() {
+        return Err("Empty relative file path".to_string());
+    }
+    let rel = Path::new(&norm);
+    if rel.is_absolute() {
+        return Err(format!("Refusing absolute path: {norm}"));
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => {
+                return Err(format!(
+                    "Refusing unsafe relative path component in '{norm}'"
+                ));
+            }
+        }
+    }
+
+    let joined = base_dir.join(rel);
+    if base_dir.exists() {
+        let canon_base = fs::canonicalize(base_dir)
+            .map_err(|e| format!("Failed resolving base directory: {e}"))?;
+        if joined.exists() {
+            let canon_file = fs::canonicalize(&joined)
+                .map_err(|e| format!("Failed resolving target file: {e}"))?;
+            if !canon_file.starts_with(&canon_base) {
+                return Err(format!(
+                    "Refusing file path escaping base folder: {}",
+                    joined.display()
+                ));
+            }
+        } else if let Some(parent) = joined.parent() {
+            if parent.exists() {
+                let canon_parent = fs::canonicalize(parent)
+                    .map_err(|e| format!("Failed resolving parent folder: {e}"))?;
+                if !canon_parent.starts_with(&canon_base) {
+                    return Err(format!(
+                        "Refusing file parent escaping base folder: {}",
+                        joined.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(joined)
+}
+
+/// Verify that `target` is either `base_dir` itself or strictly inside `base_dir`.
+pub fn ensure_dir_within_or_equal_base(base_dir: &Path, target: &Path) -> Result<(), String> {
+    if target.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Refusing path containing parent directory traversal ('..')".to_string());
+    }
+    if target == base_dir {
+        return Ok(());
+    }
+    if base_dir.exists() && target.exists() {
+        let canon_base = fs::canonicalize(base_dir)
+            .map_err(|e| format!("Failed resolving base directory: {e}"))?;
+        let canon_target = fs::canonicalize(target)
+            .map_err(|e| format!("Failed resolving target directory: {e}"))?;
+        if !canon_target.starts_with(&canon_base) {
+            return Err(format!(
+                "Refusing path outside configured base folder: {}",
+                target.display()
+            ));
+        }
+        return Ok(());
+    }
+    if target.starts_with(base_dir) {
+        return Ok(());
+    }
+    Err(format!(
+        "Refusing path outside configured base folder: {}",
+        target.display()
+    ))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LibraryTrackEntry {
+    pub relative_path: String,
+    pub category: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_sec: Option<u32>,
+    pub dedup_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LibraryIndex {
+    pub version: u32,
+    pub tracks: HashMap<String, LibraryTrackEntry>,
+    pub video_id_aliases: HashMap<String, String>,
+}
+
+impl Default for LibraryIndex {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            tracks: HashMap::new(),
+            video_id_aliases: HashMap::new(),
+        }
+    }
+}
+
+pub fn load_library_index(base_dir: &Path) -> LibraryIndex {
+    let path = base_dir.join(LIBRARY_INDEX_FILENAME);
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Err(_) => LibraryIndex::default(),
+    }
+}
+
+pub fn save_library_index_atomic(base_dir: &Path, index: &LibraryIndex) -> std::io::Result<()> {
+    let path = base_dir.join(LIBRARY_INDEX_FILENAME);
+    let json = serde_json::to_string_pretty(index)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_bytes_atomic(&path, json.as_bytes())
+}
+
+fn strip_trailing_bracket_id(stem: &str) -> &str {
+    let trimmed = stem.trim();
+    if let Some(open) = trimmed.rfind(" [") {
+        if trimmed.ends_with(']') && open > 0 {
+            return trimmed[..open].trim_end();
+        }
+    }
+    trimmed
+}
+
+/// Prune missing files/dangling aliases and passively seed unindexed `.opus` files
+/// inside the 59 canonical category directories.
+pub fn sync_library_index_with_disk(base_dir: &Path, index: &mut LibraryIndex) -> bool {
+    let mut changed = false;
+
+    let before_tracks = index.tracks.len();
+    index.tracks.retain(|_, entry| {
+        let norm = normalize_rel_path(&entry.relative_path);
+        if norm != entry.relative_path {
+            return false;
+        }
+        resolve_confined_file_in_base(base_dir, &norm)
+            .map(|p| p.is_file())
+            .unwrap_or(false)
+    });
+    if index.tracks.len() != before_tracks {
+        changed = true;
+    }
+
+    let before_aliases = index.video_id_aliases.len();
+    index
+        .video_id_aliases
+        .retain(|_, primary| index.tracks.contains_key(primary));
+    if index.video_id_aliases.len() != before_aliases {
+        changed = true;
+    }
+
+    let mut known_lower_rel_paths: HashSet<String> = index
+        .tracks
+        .values()
+        .map(|e| normalize_rel_path(&e.relative_path).to_ascii_lowercase())
+        .collect();
+
+    for cat_dir in TrackCategory::all_canonical_dirs() {
+        let dir_path = base_dir.join(&cat_dir);
+        let Ok(entries) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if file_name.starts_with('.') || !file_name.to_ascii_lowercase().ends_with(".opus") {
+                continue;
+            }
+            let rel_path = normalize_rel_path(&format!("{cat_dir}/{file_name}"));
+            let rel_lower = rel_path.to_ascii_lowercase();
+            if !known_lower_rel_paths.insert(rel_lower.clone()) {
+                continue;
+            }
+
+            let raw_stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let clean_stem = strip_trailing_bracket_id(raw_stem);
+            let (artist, title) = parse_single_line(1, clean_stem)
+                .filter(|p| p.warning.is_none())
+                .map(|p| (p.artist, p.title))
+                .unwrap_or_else(|| (String::new(), clean_stem.to_string()));
+            let dedup_key = compute_track_dedup_key(&artist, &title);
+            let synthetic_key = format!("disk:{rel_lower}");
+
+            index.tracks.insert(
+                synthetic_key,
+                LibraryTrackEntry {
+                    relative_path: rel_path,
+                    category: cat_dir.clone(),
+                    title,
+                    artist,
+                    album: None,
+                    duration_sec: None,
+                    dedup_key,
+                },
+            );
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannedLibraryTrack {
+    pub video_id: String,
+    pub category: String,
+    pub relative_path: String,
+    pub stem: String,
+    pub already_exists: bool,
+    pub promote_from: Option<String>,
+    pub matched_primary_id: Option<String>,
+}
+
+fn find_existing_library_entry<'a>(
+    base_dir: &Path,
+    index: &'a LibraryIndex,
+    video_id: &str,
+    dedup_key: &str,
+) -> Option<(String, &'a LibraryTrackEntry)> {
+    // 1. Direct videoId match
+    if let Some(entry) = index.tracks.get(video_id) {
+        if resolve_confined_file_in_base(base_dir, &entry.relative_path)
+            .is_ok_and(|p| p.is_file())
+        {
+            return Some((video_id.to_string(), entry));
+        }
+    }
+    // 2. Alias videoId match
+    if let Some(primary_id) = index.video_id_aliases.get(video_id) {
+        if let Some(entry) = index.tracks.get(primary_id) {
+            if resolve_confined_file_in_base(base_dir, &entry.relative_path)
+                .is_ok_and(|p| p.is_file())
+            {
+                return Some((primary_id.clone(), entry));
+            }
+        }
+    }
+    // 3. Normalized Artist|Title|Modifiers dedup_key match (prefer categorized over Uncategorized)
+    if !dedup_key.is_empty() && !dedup_key.starts_with('|') {
+        let mut best: Option<(String, &'a LibraryTrackEntry)> = None;
+        for (id, entry) in &index.tracks {
+            if entry.dedup_key == dedup_key
+                && resolve_confined_file_in_base(base_dir, &entry.relative_path)
+                    .is_ok_and(|p| p.is_file())
+            {
+                let is_uncat = entry.category.eq_ignore_ascii_case("Uncategorized");
+                if !is_uncat {
+                    return Some((id.clone(), entry));
+                }
+                if best.is_none() {
+                    best = Some((id.clone(), entry));
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+fn allocate_category_filename(
+    base_dir: &Path,
+    category_dir: &str,
+    track: &DownloadTrackInput,
+    owner_by_lower_rel_path: &mut HashMap<String, String>,
+) -> (String, String, String, bool) {
+    let label = build_track_label(&track.artist, &track.title);
+    let base_stem = sanitize_path_component(&label, 180);
+    let base_filename = format!("{base_stem}.opus");
+    let base_rel = normalize_rel_path(&format!("{category_dir}/{base_filename}"));
+    let base_lower = base_rel.to_ascii_lowercase();
+
+    let conflict_in_index = owner_by_lower_rel_path
+        .get(&base_lower)
+        .is_some_and(|owner| owner != &track.video_id);
+    let file_already_on_disk = base_dir.join(&base_rel).is_file();
+
+    let (stem, rel_path, already_exists) = if conflict_in_index || file_already_on_disk {
+        let disambig_stem = format!(
+            "{} [{}]",
+            sanitize_path_component(&label, 160),
+            sanitize_path_component(&track.video_id, 16)
+        );
+        let disambig_rel = normalize_rel_path(&format!("{category_dir}/{disambig_stem}.opus"));
+        let exists = base_dir.join(&disambig_rel).is_file();
+        (disambig_stem, disambig_rel, exists)
+    } else {
+        (base_stem, base_rel, false)
+    };
+
+    owner_by_lower_rel_path.insert(rel_path.to_ascii_lowercase(), track.video_id.clone());
+    (
+        stem,
+        rel_path,
+        category_dir.to_string(),
+        already_exists,
+    )
+}
+
+/// Plan tracks against the global categorized library index, performing cross-album deduplication
+/// and scheduling auto-promotion out of `Uncategorized/` when a real category is available.
+pub fn plan_library_tracks(
+    base_dir: &Path,
+    tracks: &[DownloadTrackInput],
+    default_category: Option<&str>,
+    index: &LibraryIndex,
+) -> Vec<PlannedLibraryTrack> {
+    let mut owner_by_lower_rel_path: HashMap<String, String> = HashMap::new();
+    for (id, entry) in &index.tracks {
+        let norm = normalize_rel_path(&entry.relative_path);
+        if !norm.is_empty() {
+            owner_by_lower_rel_path
+                .entry(norm.to_ascii_lowercase())
+                .or_insert_with(|| id.clone());
+        }
+    }
+
+    let mut planned = Vec::with_capacity(tracks.len());
+    let mut planned_by_vid: HashMap<String, PlannedLibraryTrack> = HashMap::new();
+    let mut planned_by_dedup: HashMap<String, PlannedLibraryTrack> = HashMap::new();
+
+    for track in tracks {
+        if let Some(prev) = planned_by_vid.get(&track.video_id) {
+            planned.push(prev.clone());
+            continue;
+        }
+
+        let target_cat = resolve_effective_category(
+            track.category.as_deref(),
+            default_category,
+            &track.artist,
+            &track.title,
+        );
+        let dedup_key = compute_track_dedup_key(&track.artist, &track.title);
+
+        if !dedup_key.is_empty() && !dedup_key.starts_with('|') {
+            if let Some(prev) = planned_by_dedup.get(&dedup_key) {
+                planned_by_vid.insert(track.video_id.clone(), prev.clone());
+                planned.push(prev.clone());
+                continue;
+            }
+        }
+
+        if let Some((primary_id, entry)) =
+            find_existing_library_entry(base_dir, index, &track.video_id, &dedup_key)
+        {
+            let old_rel = normalize_rel_path(&entry.relative_path);
+            let old_stem = Path::new(&old_rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+
+            if entry.category.eq_ignore_ascii_case("Uncategorized") && !target_cat.is_uncategorized()
+            {
+                let target_dir_str = target_cat.relative_dir();
+                let (new_stem, new_rel, cat_str, _) = allocate_category_filename(
+                    base_dir,
+                    &target_dir_str,
+                    track,
+                    &mut owner_by_lower_rel_path,
+                );
+                let item = PlannedLibraryTrack {
+                    video_id: track.video_id.clone(),
+                    category: cat_str,
+                    relative_path: new_rel,
+                    stem: new_stem,
+                    already_exists: true,
+                    promote_from: Some(old_rel),
+                    matched_primary_id: Some(primary_id),
+                };
+                planned_by_vid.insert(track.video_id.clone(), item.clone());
+                if !dedup_key.is_empty() && !dedup_key.starts_with('|') {
+                    planned_by_dedup.insert(dedup_key, item.clone());
+                }
+                planned.push(item);
+                continue;
+            }
+
+            let item = PlannedLibraryTrack {
+                video_id: track.video_id.clone(),
+                category: entry.category.clone(),
+                relative_path: old_rel,
+                stem: old_stem,
+                already_exists: true,
+                promote_from: None,
+                matched_primary_id: Some(primary_id),
+            };
+            planned_by_vid.insert(track.video_id.clone(), item.clone());
+            if !dedup_key.is_empty() && !dedup_key.starts_with('|') {
+                planned_by_dedup.insert(dedup_key, item.clone());
+            }
+            planned.push(item);
+            continue;
+        }
+
+        let target_dir_str = target_cat.relative_dir();
+        let (stem, rel_path, cat_str, already_exists) = allocate_category_filename(
+            base_dir,
+            &target_dir_str,
+            track,
+            &mut owner_by_lower_rel_path,
+        );
+        let item = PlannedLibraryTrack {
+            video_id: track.video_id.clone(),
+            category: cat_str,
+            relative_path: rel_path,
+            stem,
+            already_exists,
+            promote_from: None,
+            matched_primary_id: None,
+        };
+        planned_by_vid.insert(track.video_id.clone(), item.clone());
+        if !dedup_key.is_empty() && !dedup_key.starts_with('|') {
+            planned_by_dedup.insert(dedup_key, item.clone());
+        }
+        planned.push(item);
+    }
+
+    planned
+}
+
+/// Move a track out of `Uncategorized/` into its newly resolved category folder,
+/// update `LibraryIndex`, and rewrite all root `*.m3u8` playlists referencing `old_rel`.
+pub fn promote_track_from_uncategorized(
+    base_dir: &Path,
+    old_rel: &str,
+    new_rel: &str,
+    new_category: &str,
+    primary_id: &str,
+    index: &mut LibraryIndex,
+) -> Result<usize, String> {
+    let norm_old = normalize_rel_path(old_rel);
+    let norm_new = normalize_rel_path(new_rel);
+    let old_abs = resolve_confined_file_in_base(base_dir, &norm_old)?;
+    let new_abs = resolve_confined_file_in_base(base_dir, &norm_new)?;
+
+    if !old_abs.is_file() {
+        return Err(format!("Source file missing for promotion: {norm_old}"));
+    }
+    if let Some(parent) = new_abs.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating category directory: {e}"))?;
+    }
+
+    if fs::rename(&old_abs, &new_abs).is_err() {
+        fs::copy(&old_abs, &new_abs)
+            .map_err(|e| format!("Failed copying promoted track: {e}"))?;
+        let _ = fs::remove_file(&old_abs);
+    }
+
+    if let Some(entry) = index.tracks.get_mut(primary_id) {
+        entry.relative_path = norm_new.clone();
+        entry.category = new_category.to_string();
+    }
+
+    let rewritten = rewrite_root_m3u8_references(base_dir, &norm_old, &norm_new);
+    Ok(rewritten)
+}
+
+/// Rewrite all root-level `*.m3u8` files in `base_dir` replacing `old_rel` with `new_rel`.
+pub fn rewrite_root_m3u8_references(base_dir: &Path, old_rel: &str, new_rel: &str) -> usize {
+    let norm_old_lower = normalize_rel_path(old_rel).to_ascii_lowercase();
+    let norm_new = single_line_m3u_text(&normalize_rel_path(new_rel));
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return 0;
+    };
+
+    let mut updated_files = 0usize;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_m3u8 = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u8"));
+        if !is_m3u8 {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+
+        let mut modified = false;
+        let mut rebuilt = String::with_capacity(raw.len());
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && normalize_rel_path(trimmed).to_ascii_lowercase() == norm_old_lower
+            {
+                rebuilt.push_str(&norm_new);
+                modified = true;
+            } else {
+                rebuilt.push_str(line);
+            }
+            rebuilt.push('\n');
+        }
+
+        if modified && write_bytes_atomic(&path, rebuilt.as_bytes()).is_ok() {
+            updated_files += 1;
+        }
+    }
+
+    updated_files
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -536,7 +1087,7 @@ pub fn m3u8_filename_for_playlist(playlist_name: &str) -> String {
     format!("{base}.m3u8")
 }
 
-/// Atomically write `<playlist_name>.m3u8` (UTF-8, `#EXTM3U`, `#PLAYLIST`, `#EXTINF`, bare relative filenames).
+/// Atomically write `<playlist_name>.m3u8` (UTF-8, `#EXTM3U`, `#PLAYLIST`, `#EXTINF`, forward-slash relative paths).
 pub fn write_m3u8_atomic(
     dir: &Path,
     playlist_name: &str,
@@ -553,14 +1104,15 @@ pub fn write_m3u8_atomic(
         if let Ok(existing_raw) = fs::read_to_string(&path) {
             let incoming_lower: HashSet<String> = entries
                 .iter()
-                .map(|e| e.filename.to_ascii_lowercase())
+                .map(|e| normalize_rel_path(&e.filename).to_ascii_lowercase())
                 .collect();
-            for prev in parse_existing_m3u8(&existing_raw) {
+            for mut prev in parse_existing_m3u8(&existing_raw) {
+                prev.filename = normalize_rel_path(&prev.filename);
                 let key = prev.filename.to_ascii_lowercase();
+                let exists_on_disk = resolve_confined_file_in_base(dir, &prev.filename)
+                    .is_ok_and(|p| p.is_file());
                 // Keep existing entry if file still exists or is part of this run.
-                if (dir.join(&prev.filename).is_file() || incoming_lower.contains(&key))
-                    && seen_lower.insert(key)
-                {
+                if (exists_on_disk || incoming_lower.contains(&key)) && seen_lower.insert(key) {
                     merged.push(prev);
                 }
             }
@@ -568,9 +1120,11 @@ pub fn write_m3u8_atomic(
     }
 
     for entry in entries {
-        let key = entry.filename.to_ascii_lowercase();
+        let mut norm_entry = entry.clone();
+        norm_entry.filename = normalize_rel_path(&norm_entry.filename);
+        let key = norm_entry.filename.to_ascii_lowercase();
         if seen_lower.insert(key) {
-            merged.push(entry.clone());
+            merged.push(norm_entry);
         }
     }
 
@@ -652,6 +1206,8 @@ mod tests {
                 album: None,
                 duration_sec: Some(257),
                 thumbnail_url: None,
+                category: None,
+                music_video_type: None,
             },
             DownloadTrackInput {
                 video_id: "vidBBB".to_string(),
@@ -660,6 +1216,8 @@ mod tests {
                 album: None,
                 duration_sec: Some(260),
                 thumbnail_url: None,
+                category: None,
+                music_video_type: None,
             },
         ];
 
@@ -790,25 +1348,25 @@ mod tests {
         assert_eq!(miss.existing_track_count, 0);
         assert_eq!(miss.suggested_new_name, "Late Night Mix");
 
-        let dir1 = resolve_confined_playlist_dir(&base, "Late Night Mix (@hubert17)").unwrap();
+        let dir1 = base.join("1980s/Silver_slow");
         fs::create_dir_all(&dir1).unwrap();
         fs::write(dir1.join("Artist - One.opus"), b"a").unwrap();
         fs::write(dir1.join("Artist - Two.opus"), b"b").unwrap();
         let entries1 = vec![
             M3uEntry {
-                filename: "Artist - One.opus".to_string(),
+                filename: "1980s/Silver_slow/Artist - One.opus".to_string(),
                 title: "One".to_string(),
                 artist: "Artist".to_string(),
                 duration_sec: Some(180),
             },
             M3uEntry {
-                filename: "Artist - Two.opus".to_string(),
+                filename: "1980s/Silver_slow/Artist - Two.opus".to_string(),
                 title: "Two".to_string(),
                 artist: "Artist".to_string(),
                 duration_sec: Some(200),
             },
         ];
-        write_m3u8_atomic(&dir1, "Late Night Mix (@hubert17)", &entries1, false).unwrap();
+        write_m3u8_atomic(&base, "Late Night Mix (@hubert17)", &entries1, false).unwrap();
 
         let hit1 = inspect_existing_library_playlist(&base, "Late Night Mix", Some("hubert17"))
             .unwrap();
@@ -821,14 +1379,144 @@ mod tests {
             inspect_existing_library_playlist(&base, "Late Night Mix", Some("alice")).unwrap();
         assert!(!other_user.exists);
 
-        // If (2) also exists, suggest (3)
-        let dir2 = resolve_confined_playlist_dir(&base, "Late Night Mix (2) (@hubert17)").unwrap();
-        fs::create_dir_all(&dir2).unwrap();
-        fs::write(dir2.join("Artist - Three.opus"), b"c").unwrap();
+        // If (2) also exists at root, suggest (3)
+        write_m3u8_atomic(&base, "Late Night Mix (2) (@hubert17)", &entries1[..1], false).unwrap();
         let hit2 = inspect_existing_library_playlist(&base, "Late Night Mix", Some("hubert17"))
             .unwrap();
         assert!(hit2.exists);
         assert_eq!(hit2.suggested_new_name, "Late Night Mix (3)");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn library_index_deduplicates_across_albums_seeds_disk_and_promotes_uncategorized() {
+        let base = temp_test_dir("lib_index");
+        let uncat_dir = base.join("Uncategorized");
+        let pre_cat_dir = base.join("1980s/Silver_upbeat");
+        fs::create_dir_all(&uncat_dir).unwrap();
+        fs::create_dir_all(&pre_cat_dir).unwrap();
+
+        // Pre-existing categorized file on disk (not yet in JSON)
+        fs::write(pre_cat_dir.join("Toto - Africa.opus"), b"africa").unwrap();
+        // Existing uncategorized file on disk + in root m3u8
+        fs::write(uncat_dir.join("James Ingram - Just Once.opus"), b"justonce").unwrap();
+
+        let mut index = LibraryIndex::default();
+        index.tracks.insert(
+            "vid_just_once_orig".to_string(),
+            LibraryTrackEntry {
+                relative_path: "Uncategorized/James Ingram - Just Once.opus".to_string(),
+                category: "Uncategorized".to_string(),
+                title: "Just Once".to_string(),
+                artist: "James Ingram".to_string(),
+                album: None,
+                duration_sec: Some(270),
+                dedup_key: compute_track_dedup_key("James Ingram", "Just Once"),
+            },
+        );
+        save_library_index_atomic(&base, &index).unwrap();
+
+        write_m3u8_atomic(
+            &base,
+            "Old Mix",
+            &[M3uEntry {
+                filename: "Uncategorized/James Ingram - Just Once.opus".to_string(),
+                title: "Just Once".to_string(),
+                artist: "James Ingram".to_string(),
+                duration_sec: Some(270),
+            }],
+            false,
+        )
+        .unwrap();
+
+        // Sync seeds Toto - Africa from disk
+        assert!(sync_library_index_with_disk(&base, &mut index));
+        assert!(index
+            .tracks
+            .values()
+            .any(|e| e.relative_path == "1980s/Silver_upbeat/Toto - Africa.opus"));
+
+        // Plan a new batch with:
+        // 1) Cross-album Toto - Africa (different videoId + Remastered title + different tag) -> stays in 1980s/Silver_upbeat
+        // 2) James Ingram - Just Once tagged 1980s/Silver_slow -> auto-promoted out of Uncategorized
+        // 3) Ric Segreto tagged OPM/1980s/Silver_slow -> brand new download
+        let inputs = vec![
+            DownloadTrackInput {
+                video_id: "vid_toto_remaster".to_string(),
+                title: "Africa (2018 Remaster)".to_string(),
+                artist: "Toto".to_string(),
+                album: None,
+                duration_sec: Some(295),
+                thumbnail_url: None,
+                category: Some("1980s/Silver_slow".to_string()),
+                music_video_type: None,
+            },
+            DownloadTrackInput {
+                video_id: "vid_just_once_other_album".to_string(),
+                title: "Just Once".to_string(),
+                artist: "James Ingram".to_string(),
+                album: None,
+                duration_sec: Some(270),
+                thumbnail_url: None,
+                category: Some("1980s/Silver_slow".to_string()),
+                music_video_type: None,
+            },
+            DownloadTrackInput {
+                video_id: "vid_ric".to_string(),
+                title: "Don't Know What To Do".to_string(),
+                artist: "Ric Segreto".to_string(),
+                album: None,
+                duration_sec: Some(240),
+                thumbnail_url: None,
+                category: Some("OPM/1980s/Silver_slow".to_string()),
+                music_video_type: None,
+            },
+        ];
+
+        let planned = plan_library_tracks(&base, &inputs, None, &index);
+        assert_eq!(planned.len(), 3);
+
+        // Toto reused in existing category (not moved!)
+        assert!(planned[0].already_exists);
+        assert_eq!(planned[0].promote_from, None);
+        assert_eq!(planned[0].relative_path, "1980s/Silver_upbeat/Toto - Africa.opus");
+
+        // Just Once scheduled for auto-promotion
+        assert!(planned[1].already_exists);
+        assert_eq!(
+            planned[1].promote_from.as_deref(),
+            Some("Uncategorized/James Ingram - Just Once.opus")
+        );
+        assert_eq!(
+            planned[1].relative_path,
+            "1980s/Silver_slow/James Ingram - Just Once.opus"
+        );
+
+        let updated_m3u_count = promote_track_from_uncategorized(
+            &base,
+            planned[1].promote_from.as_deref().unwrap(),
+            &planned[1].relative_path,
+            &planned[1].category,
+            planned[1].matched_primary_id.as_deref().unwrap(),
+            &mut index,
+        )
+        .unwrap();
+        assert_eq!(updated_m3u_count, 1);
+        assert!(!base.join("Uncategorized/James Ingram - Just Once.opus").exists());
+        assert!(base
+            .join("1980s/Silver_slow/James Ingram - Just Once.opus")
+            .is_file());
+        let rewritten_m3u = fs::read_to_string(base.join("Old Mix.m3u8")).unwrap();
+        assert!(rewritten_m3u.contains("1980s/Silver_slow/James Ingram - Just Once.opus"));
+        assert!(!rewritten_m3u.contains("Uncategorized/"));
+
+        // Ric Segreto planned as new download into OPM/1980s/Silver_slow
+        assert!(!planned[2].already_exists);
+        assert_eq!(
+            planned[2].relative_path,
+            "OPM/1980s/Silver_slow/Ric Segreto - Don't Know What To Do.opus"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

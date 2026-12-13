@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  joinPlaylistM3u8PreviewPath,
   joinPreviewPath,
   sanitizeFolderSegment,
   stripIllegalFilenameChars,
@@ -33,5 +34,9 @@ test('joinPreviewPath builds platform-consistent folder previews', () => {
   assert.equal(
     joinPreviewPath('/Users/alice/Music/ytm-deck/', 'Chill: Beats'),
     '/Users/alice/Music/ytm-deck/Chill_ Beats'
+  );
+  assert.equal(
+    joinPlaylistM3u8PreviewPath('/Users/alice/Music/ytm-deck/', 'Chill: Beats'),
+    '/Users/alice/Music/ytm-deck/Chill_ Beats.m3u8'
   );
 });

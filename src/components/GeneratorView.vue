@@ -39,7 +39,8 @@ import {
   stripOwnerSuffix,
 } from '@/utils/clientContext.ts';
 import { copyTextToClipboard } from '@/utils/clipboard.ts';
-import { joinPreviewPath, stripIllegalFilenameChars } from '@/utils/downloadPaths.ts';
+import { joinPlaylistM3u8PreviewPath, stripIllegalFilenameChars } from '@/utils/downloadPaths.ts';
+import { CATEGORY_OPTION_GROUPS } from '@/utils/categories.ts';
 import { previewTracklist } from '@/utils/parserPreview.ts';
 import { useConfirmAction, useTransientFlag } from '@/utils/useTransientFlag.ts';
 
@@ -198,7 +199,7 @@ function handlePlaylistSelect(e: Event) {
 
 const defaultDownloadPreview = computed(() => {
   const base = authStore.settingsView?.resolvedDownloadBaseDir ?? '';
-  return joinPreviewPath(base, gen.effectivePlaylistTitle);
+  return joinPlaylistM3u8PreviewPath(base, gen.effectivePlaylistTitle);
 });
 
 async function persistLibraryBaseDir(nextRaw: string) {
@@ -414,7 +415,7 @@ async function handleCopyAiPrompt() {
             <option value="private">Private</option>
           </select>
         </div>
-        <div v-if="!isPoordooytifyPlugin" class="sm:col-span-3 space-y-1.5">
+        <div v-if="!isPoordooytifyPlugin" class="sm:col-span-2 space-y-1.5">
           <label class="text-xs font-medium text-[var(--muted-foreground)]">Description (Optional)</label>
           <input
             v-model="gen.playlistDescription"
@@ -422,6 +423,21 @@ async function handleCopyAiPrompt() {
             placeholder="Official studio masters curated with YTM-Deck"
             class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           />
+        </div>
+        <div v-if="!isPoordooytifyPlugin" class="space-y-1.5">
+          <label class="text-xs font-medium text-[var(--muted-foreground)]">Default Category (Optional)</label>
+          <select
+            :value="gen.defaultCategory ?? ''"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            @change="gen.defaultCategory = ($event.target as HTMLSelectElement).value || null"
+          >
+            <option value="">Auto (line tags / JP & Mandarin / Uncategorized)</option>
+            <optgroup v-for="grp in CATEGORY_OPTION_GROUPS" :key="grp.group" :label="grp.group">
+              <option v-for="opt in grp.options" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </optgroup>
+          </select>
         </div>
       </div>
 
@@ -492,8 +508,11 @@ async function handleCopyAiPrompt() {
           </Button>
         </div>
         <div class="text-[11px] font-mono text-[var(--muted-foreground)] truncate" :title="defaultDownloadPreview">
-          Playlist output: {{ defaultDownloadPreview }}
+          Playlist .m3u8: {{ defaultDownloadPreview }}
         </div>
+        <p class="text-[11px] text-[var(--muted-foreground)]">
+          Audio tracks are stored once in categorized subfolders (<code class="font-mono">1980s/Silver_slow/</code>, <code class="font-mono">OPM/</code>, etc.) to prevent duplicates across playlists.
+        </p>
       </div>
 
       <!-- Song List Editor -->
@@ -504,6 +523,9 @@ async function handleCopyAiPrompt() {
               <label class="text-xs font-semibold text-[var(--foreground)]">Song List</label>
               <div class="flex flex-wrap items-center justify-end gap-1.5">
                 <Badge tone="neutral">{{ preview.validLines }} songs</Badge>
+                <Badge v-if="preview.categorizedLines > 0" tone="accent">
+                  {{ preview.categorizedLines }} categorized
+                </Badge>
                 <Badge v-if="preview.duplicateLines > 0" tone="warning">
                   {{ preview.duplicateLines }} duplicate(s)
                 </Badge>
@@ -581,6 +603,9 @@ async function handleCopyAiPrompt() {
           </label>
           <div class="flex flex-wrap items-center gap-1.5">
             <Badge tone="neutral">{{ preview.validLines }} songs</Badge>
+            <Badge v-if="preview.categorizedLines > 0" tone="accent">
+              {{ preview.categorizedLines }} categorized
+            </Badge>
             <Badge v-if="preview.duplicateLines > 0" tone="warning">
               {{ preview.duplicateLines }} duplicate(s)
             </Badge>
@@ -622,12 +647,12 @@ async function handleCopyAiPrompt() {
           rows="9"
           wrap="off"
           class="w-full whitespace-pre overflow-auto rounded-xl border border-[var(--input)] bg-[var(--background)] p-3.5 font-mono text-sm sm:text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-          placeholder="Daft Punk - Instant Crush&#10;Radiohead - Weird Fishes/Arpeggi&#10;Fleetwood Mac - Dreams&#10;Blink-182 - All the Small Things"
+          placeholder="James Ingram - Just Once : 1980s, slow&#10;Ric Segreto - Don't Know What To Do : OPM, 1980s, slow&#10;YOASOBI - Idol : Japanese&#10;Fleetwood Mac - Dreams"
           @keydown.ctrl.enter.prevent="handleEditorShortcut"
           @keydown.meta.enter.prevent="handleEditorShortcut"
         />
         <p class="text-[11px] text-[var(--muted-foreground)]">
-          Tip: <span class="hidden sm:inline">Press <kbd class="rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px]">Ctrl+Enter</kbd> to resolve. </span>Add <code class="font-mono">(Live)</code> or <code class="font-mono">(Acoustic)</code> only when you want non-studio versions.
+          Tip: <span class="hidden sm:inline">Press <kbd class="rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px]">Ctrl+Enter</kbd> to resolve. </span>Optional category suffix: <code class="font-mono">: 1980s, slow</code> or <code class="font-mono">: OPM, 1980s, slow</code>. Add <code class="font-mono">(Live)</code> or <code class="font-mono">(Acoustic)</code> only when you want non-studio versions.
         </p>
       </div>
 
@@ -742,7 +767,7 @@ async function handleCopyAiPrompt() {
             @click="handleConflictReplace"
           >
             <Trash2 class="h-4 w-4 shrink-0" />
-            <span class="truncate">Replace Existing (remove old tracks)</span>
+            <span class="truncate">Replace Playlist (overwrite .m3u8)</span>
           </Button>
         </div>
 

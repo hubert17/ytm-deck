@@ -12,13 +12,17 @@
   --muted-foreground: #64748b;
   --border: #e2e8f0;
   --input: #cbd5e1;
-  --primary: #e11d48;
-  --primary-hover: #be123c;
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
   --primary-foreground: #ffffff;
-  --ring: rgba(244, 63, 94, 0.5);
-  --accent-bg: rgba(244, 63, 94, 0.15);
-  --accent-fg: #e11d48;
-  --accent-border: rgba(244, 63, 94, 0.3);
+  --ring: rgba(37, 99, 235, 0.45);
+  --accent-bg: rgba(37, 99, 235, 0.12);
+  --accent-fg: #1d4ed8;
+  --accent-border: rgba(37, 99, 235, 0.28);
+  --info: #2563eb;
+  --info-bg: rgba(37, 99, 235, 0.12);
+  --info-fg: #1d4ed8;
+  --info-border: rgba(37, 99, 235, 0.28);
 }
 
 .dark {
@@ -30,13 +34,17 @@
   --muted-foreground: #94a3b8;
   --border: #252a36;
   --input: #2e3444;
-  --primary: #f43f5e;
-  --primary-hover: #e11d48;
+  --primary: #3b82f6;
+  --primary-hover: #2563eb;
   --primary-foreground: #ffffff;
-  --ring: rgba(244, 63, 94, 0.5);
-  --accent-bg: rgba(244, 63, 94, 0.15);
-  --accent-fg: #fb7185;
-  --accent-border: rgba(244, 63, 94, 0.3);
+  --ring: rgba(59, 130, 246, 0.5);
+  --accent-bg: rgba(59, 130, 246, 0.15);
+  --accent-fg: #60a5fa;
+  --accent-border: rgba(59, 130, 246, 0.3);
+  --info: #3b82f6;
+  --info-bg: rgba(59, 130, 246, 0.15);
+  --info-fg: #60a5fa;
+  --info-border: rgba(59, 130, 246, 0.3);
 }
 
 html.client-poordooytify {

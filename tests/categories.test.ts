@@ -1,0 +1,75 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  CATEGORY_OPTION_GROUPS,
+  detectCategoryFromScript,
+  formatCategoryLabel,
+  normalizeCanonicalCategory,
+  parseInlineCategorySuffix,
+  resolveEffectiveCategory,
+} from '../src/utils/categories.ts';
+
+test('CATEGORY_OPTION_GROUPS covers 59 canonical directories with frcalt', () => {
+  const allValues = CATEGORY_OPTION_GROUPS.flatMap((g) => g.options.map((o) => o.value));
+  assert.equal(allValues.length, 59);
+  assert.ok(allValues.includes('1960s/Platinum_slow'));
+  assert.ok(allValues.includes('1980s/Silver_dance'));
+  assert.ok(allValues.includes('1990s/Bronze_frcalt'));
+  assert.ok(allValues.includes('OPM/1980s/Silver_slow'));
+  assert.ok(allValues.includes('OPM/2020s/Chrome_frcalt'));
+  assert.ok(allValues.includes('Japanese'));
+  assert.ok(allValues.includes('Mandarin'));
+  assert.ok(allValues.includes('Uncategorized'));
+  assert.equal(allValues.some((v) => v.includes('frc_alt')), false);
+});
+
+test('parseInlineCategorySuffix mirrors Rust parser and preserves colons in titles', () => {
+  assert.deepEqual(parseInlineCategorySuffix('James Ingram - Just Once : 1980s, slow'), {
+    trackText: 'James Ingram - Just Once',
+    category: '1980s/Silver_slow',
+  });
+  assert.deepEqual(
+    parseInlineCategorySuffix("Ric Segreto - Don't Know What To Do : OPM, 1980s, slow"),
+    {
+      trackText: "Ric Segreto - Don't Know What To Do",
+      category: 'OPM/1980s/Silver_slow',
+    }
+  );
+  assert.deepEqual(parseInlineCategorySuffix('Nirvana - Come As You Are : 90s, alternative'), {
+    trackText: 'Nirvana - Come As You Are',
+    category: '1990s/Bronze_frcalt',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('YOASOBI - Idol : Japanese'), {
+    trackText: 'YOASOBI - Idol',
+    category: 'Japanese',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Artist - Song: Part 2'), {
+    trackText: 'Artist - Song: Part 2',
+    category: null,
+  });
+});
+
+test('detectCategoryFromScript and resolveEffectiveCategory follow expected precedence', () => {
+  assert.equal(detectCategoryFromScript('Yoasobi', 'アイドル'), 'Japanese');
+  assert.equal(detectCategoryFromScript('周杰倫', '夜曲'), 'Mandarin');
+  assert.equal(detectCategoryFromScript('BTS', 'Dynamite 한국어'), 'Uncategorized');
+  assert.equal(detectCategoryFromScript('Daft Punk', 'Instant Crush'), 'Uncategorized');
+
+  assert.equal(
+    resolveEffectiveCategory('1980s/Silver_slow', 'OPM/1990s/Bronze_slow', 'Yoasobi', 'アイドル'),
+    '1980s/Silver_slow'
+  );
+  assert.equal(
+    resolveEffectiveCategory(null, 'OPM/1990s/Bronze_slow', 'Yoasobi', 'アイドル'),
+    'OPM/1990s/Bronze_slow'
+  );
+  assert.equal(resolveEffectiveCategory(null, null, 'Yoasobi', 'アイドル'), 'Japanese');
+});
+
+test('formatCategoryLabel and normalizeCanonicalCategory format cleanly', () => {
+  assert.equal(normalizeCanonicalCategory('opm/1980s/silver_frcalt'), 'OPM/1980s/Silver_frcalt');
+  assert.equal(normalizeCanonicalCategory('../etc'), null);
+  assert.equal(formatCategoryLabel('1980s/Silver_slow'), '1980s · Silver Slow');
+  assert.equal(formatCategoryLabel('OPM/1990s/Bronze_frcalt'), 'OPM 1990s · Bronze FRC/Alt');
+  assert.equal(formatCategoryLabel('Japanese'), 'Japanese');
+});

@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils';
 
 const props = withDefaults(
   defineProps<{
-    tone?: 'neutral' | 'success' | 'warning' | 'danger' | 'accent';
+    tone?: 'neutral' | 'info' | 'success' | 'warning' | 'danger' | 'accent';
   }>(),
   {
     tone: 'neutral',
@@ -13,6 +13,8 @@ const props = withDefaults(
 
 const toneClass = computed(() => {
   switch (props.tone) {
+    case 'info':
+      return 'bg-[var(--info-bg)] text-[var(--info-fg)] border-[var(--info-border)]';
     case 'success':
       return 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
     case 'warning':

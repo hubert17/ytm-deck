@@ -1,8 +1,11 @@
+import { parseInlineCategorySuffix } from './categories.ts';
+
 export interface TracklistPreviewStats {
   totalLines: number;
   validLines: number;
   missingSeparatorLines: number;
   duplicateLines: number;
+  categorizedLines: number;
 }
 
 const PREFIX_RE = /^(?:\d{1,4}\s*[.)]\s+|[-*•]\s+)/;
@@ -42,6 +45,7 @@ export function previewTracklist(raw: string): TracklistPreviewStats {
   let validLines = 0;
   let missingSeparatorLines = 0;
   let duplicateLines = 0;
+  let categorizedLines = 0;
 
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -52,7 +56,8 @@ export function previewTracklist(raw: string): TracklistPreviewStats {
     if (!cleaned) continue;
 
     totalLines += 1;
-    const parts = splitArtistTitle(cleaned);
+    const { trackText, category } = parseInlineCategorySuffix(cleaned);
+    const parts = splitArtistTitle(trackText);
     if (!parts) {
       missingSeparatorLines += 1;
       continue;
@@ -64,6 +69,9 @@ export function previewTracklist(raw: string): TracklistPreviewStats {
     } else {
       seen.add(key);
       validLines += 1;
+      if (category) {
+        categorizedLines += 1;
+      }
     }
   }
 
@@ -72,6 +80,7 @@ export function previewTracklist(raw: string): TracklistPreviewStats {
     validLines,
     missingSeparatorLines,
     duplicateLines,
+    categorizedLines,
   };
 }
 

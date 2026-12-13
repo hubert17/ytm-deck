@@ -1,3 +1,5 @@
+import { parseInlineCategorySuffix } from './categories.ts';
+
 export interface AiChatTarget {
   id: 'gemini' | 'chatgpt';
   label: string;
@@ -44,7 +46,8 @@ export function extractExistingTracks(rawLines: string): string[] {
     const cleaned = trimmed.replace(PREFIX_RE, '').replace(/\s+/g, ' ').trim();
     if (!cleaned) continue;
 
-    const key = cleaned.toLowerCase();
+    const { trackText } = parseInlineCategorySuffix(cleaned);
+    const key = trackText.toLowerCase();
     if (!seen.has(key)) {
       seen.add(key);
       tracks.push(cleaned);
@@ -123,14 +126,22 @@ Then grill me with 2 to 4 short, high-impact questions or option sets to dial in
 
 ## Step 3: Generate the Poordooytify Song List
 
-Once confirmed, output the exact requested number of tracks inside a single plain-text fenced code block (\`\`\`text) formatted strictly as one song per line:
+Once confirmed, output the exact requested number of tracks inside a single plain-text fenced code block (\`\`\`text) formatted strictly as one song per line with an instant-categorization suffix:
 
 \`\`\`text
-Artist - Title
+Artist - Title : <category>
 \`\`\`
 
+Use these exact category rules after \` : \`:
+- **Western / International (1960s–2020s):** \`Artist - Title : <decade>, <tempo>\` (example: \`James Ingram - Just Once : 1980s, slow\`)
+- **OPM (Philippine music):** \`Artist - Title : OPM, <decade>, <tempo>\` (example: \`Ric Segreto - Don't Know What To Do : OPM, 1980s, slow\`)
+- **Allowed decades** (use the track's chart/radio peak era): \`1960s\`, \`1970s\`, \`1980s\`, \`1990s\`, \`2000s\`, \`2010s\`, \`2020s\`
+- **Allowed tempo/genre slots** (pick the best single fit): \`slow\` (ballads/chill), \`upbeat\` (pop/rock/midtempo), \`dance\` (dance/retro/new wave/disco), \`frcalt\` (folk rock, country, alternative)
+- **Japanese / Mandarin:** \`Artist - Title : Japanese\` (example: \`YOASOBI - Idol : Japanese\`) or \`Artist - Title : Mandarin\`
+- **Fallback:** \`Artist - Title : Uncategorized\` if era/region cannot be determined cleanly
+
 Follow these formatting and matching rules strictly so Poordooytify resolves studio masters cleanly:
-- **Strict line format:** Use \`Artist - Title\` with a single spaced hyphen (\` - \`). Do NOT include track numbers, bullet points, release years, album names, commentary, or blank lines inside the code block.
+- **Strict line format:** Use \`Artist - Title : <category>\` with a single spaced hyphen (\` - \`) and trailing \` : \`. Do NOT include track numbers, bullet points, release years in the title, album names, commentary, or blank lines inside the code block.
 - **Studio masters by default:** Use clean canonical artist and song titles. Do NOT add tags like \`(Live)\`, \`(Acoustic)\`, \`(Remix)\`, \`(Cover)\`, \`(Karaoke)\`, \`(Remastered)\`, or \`(Official Video)\` unless I specifically requested that non-studio version (Poordooytify targets official studio master recordings and treats modifier words as explicit overrides).
 - **Clean artist naming:** Put the primary artist on the left of \` - \`; avoid extra \`feat.\` clutter unless needed to distinguish the track.
 - **Radio sequencing & zero duplicates:** Sequence the tracks like a real FM broadcast with smooth energy and tempo flow while obeying the artist repeat cap and no-back-to-back rule. Never duplicate tracks. If I ask to add more songs later (e.g., "add 50 more"), output only brand-new tracks that do not duplicate anything already listed above.`;
@@ -171,14 +182,22 @@ Then grill me with 2 to 4 short, high-impact questions or option sets to dial in
 
 ## Step 3: Generate the YTM-Deck Song List
 
-Once confirmed, output the exact requested number of tracks inside a single plain-text fenced code block (\`\`\`text) formatted strictly as one song per line:
+Once confirmed, output the exact requested number of tracks inside a single plain-text fenced code block (\`\`\`text) formatted strictly as one song per line with an instant-categorization suffix:
 
 \`\`\`text
-Artist - Title
+Artist - Title : <category>
 \`\`\`
 
+Use these exact category rules after \` : \`:
+- **Western / International (1960s–2020s):** \`Artist - Title : <decade>, <tempo>\` (example: \`James Ingram - Just Once : 1980s, slow\`)
+- **OPM (Philippine music):** \`Artist - Title : OPM, <decade>, <tempo>\` (example: \`Ric Segreto - Don't Know What To Do : OPM, 1980s, slow\`)
+- **Allowed decades** (use the track's chart/radio peak era): \`1960s\`, \`1970s\`, \`1980s\`, \`1990s\`, \`2000s\`, \`2010s\`, \`2020s\`
+- **Allowed tempo/genre slots** (pick the best single fit): \`slow\` (ballads/chill), \`upbeat\` (pop/rock/midtempo), \`dance\` (dance/retro/new wave/disco), \`frcalt\` (folk rock, country, alternative)
+- **Japanese / Mandarin:** \`Artist - Title : Japanese\` (example: \`YOASOBI - Idol : Japanese\`) or \`Artist - Title : Mandarin\`
+- **Fallback:** \`Artist - Title : Uncategorized\` if era/region cannot be determined cleanly
+
 Follow these formatting and matching rules strictly so YTM-Deck resolves studio masters cleanly:
-- **Strict line format:** Use \`Artist - Title\` with a single spaced hyphen (\` - \`). Do NOT include track numbers, bullet points, release years, album names, commentary, or blank lines inside the code block.
+- **Strict line format:** Use \`Artist - Title : <category>\` with a single spaced hyphen (\` - \`) and trailing \` : \`. Do NOT include track numbers, bullet points, release years in the title, album names, commentary, or blank lines inside the code block.
 - **Studio masters by default:** Use clean canonical artist and song titles. Do NOT add tags like \`(Live)\`, \`(Acoustic)\`, \`(Remix)\`, \`(Cover)\`, \`(Karaoke)\`, \`(Remastered)\`, or \`(Official Video)\` unless I specifically requested that non-studio version (YTM-Deck targets official studio Art Tracks and treats modifier words as explicit overrides).
 - **Clean artist naming:** Put the primary artist on the left of \` - \`; avoid extra \`feat.\` clutter unless needed to distinguish the track.
 - **Radio sequencing & zero duplicates:** Sequence the tracks like a real FM broadcast with smooth energy and tempo flow while obeying the artist repeat cap and no-back-to-back rule. Never duplicate tracks. If I ask to add more songs later (e.g., "add 50 more"), output only brand-new tracks that do not duplicate anything already listed above.`;

@@ -40,7 +40,7 @@
       if (isPlugin) {
         themeColorMeta.setAttribute('content', isDark ? '#0c0f0d' : '#16a34a');
       } else {
-        themeColorMeta.setAttribute('content', isDark ? '#0b0d11' : '#e11d48');
+        themeColorMeta.setAttribute('content', isDark ? '#0b0d11' : '#2563eb');
       }
     }
 

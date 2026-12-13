@@ -315,6 +315,8 @@ mod tests {
             is_topic_channel: false,
             auto_generated_verified: None,
             confidence: 0.99,
+            view_count: None,
+            view_count_text: None,
         };
         cache.entries.insert(
             "fresh|song".to_string(),

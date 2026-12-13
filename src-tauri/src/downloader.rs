@@ -10,16 +10,19 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, watch, Semaphore};
 use uuid::Uuid;
 use ytm_deck_core::m3u::{
-    ensure_dir_within_base, format_playlist_name_with_owner, inspect_existing_library_playlist,
-    load_manifest, plan_track_filenames, prune_orphaned_opus_files, resolve_confined_playlist_dir,
-    sanitize_owner_username, sanitize_path_component, save_manifest_atomic, write_m3u8_atomic,
-    M3uEntry, ManifestTrackEntry,
+    ensure_dir_within_or_equal_base, format_playlist_name_with_owner,
+    inspect_existing_library_playlist, load_library_index, m3u8_filename_for_playlist,
+    normalize_rel_path, parse_existing_m3u8, plan_library_tracks,
+    promote_track_from_uncategorized, resolve_confined_file_in_base, sanitize_owner_username,
+    sanitize_path_component, save_library_index_atomic, sync_library_index_with_disk,
+    write_m3u8_atomic, LibraryTrackEntry, M3uEntry,
 };
 use ytm_deck_core::models::{
     DownloadBatchSnapshot, DownloadBatchStatus, DownloadTrackInput, DownloadTrackState,
-    DownloadTrackStatus, ExistingLibraryPlaylistCheck, StartDownloadRequest,
+    DownloadTrackStatus, ExistingLibraryPlaylistCheck, MusicVideoType, StartDownloadRequest,
 };
 use ytm_deck_core::navidrome::{trigger_quick_scan, NavidromeScanOutcome};
+use ytm_deck_core::parser::compute_track_dedup_key;
 use ytm_deck_core::storage::AppStorage;
 
 type DownloadUpdateCallback = Arc<dyn Fn(DownloadBatchSnapshot) + Send + Sync>;
@@ -28,13 +31,17 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn find_active_batch_for_dir<'a>(
+fn find_active_batch_for_playlist<'a>(
     batches: &'a [DownloadBatchSnapshot],
-    target_dir: &Path,
+    library_root: &Path,
+    playlist_name: &str,
 ) -> Option<&'a DownloadBatchSnapshot> {
-    let target_lower = target_dir.to_string_lossy().to_ascii_lowercase();
+    let root_lower = library_root.to_string_lossy().to_ascii_lowercase();
+    let name_lower = playlist_name.trim().to_ascii_lowercase();
     batches.iter().find(|b| {
-        b.status.is_active() && b.target_dir.to_ascii_lowercase() == target_lower
+        b.status.is_active()
+            && b.target_dir.to_ascii_lowercase() == root_lower
+            && b.playlist_name.trim().to_ascii_lowercase() == name_lower
     })
 }
 
@@ -45,6 +52,8 @@ pub struct DownloadManager {
     batches: Arc<Mutex<Vec<DownloadBatchSnapshot>>>,
     cancel_map: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_pids: Arc<Mutex<HashSet<u32>>>,
+    library_lock: Arc<Mutex<()>>,
+    in_flight_paths: Arc<Mutex<HashSet<String>>>,
     tx: broadcast::Sender<DownloadBatchSnapshot>,
     on_update: Arc<Mutex<Option<DownloadUpdateCallback>>>,
 }
@@ -89,6 +98,8 @@ impl DownloadManager {
             batches: Arc::new(Mutex::new(loaded)),
             cancel_map: Arc::new(Mutex::new(HashMap::new())),
             active_pids: Arc::new(Mutex::new(HashSet::new())),
+            library_lock: Arc::new(Mutex::new(())),
+            in_flight_paths: Arc::new(Mutex::new(HashSet::new())),
             tx,
             on_update: Arc::new(Mutex::new(None)),
         }
@@ -136,7 +147,7 @@ impl DownloadManager {
     pub fn resolve_batch_archive_target(
         &self,
         batch_id: &str,
-    ) -> Result<(String, PathBuf), (u16, String)> {
+    ) -> Result<(String, PathBuf, PathBuf), (u16, String)> {
         let batch = lock_unpoisoned(&self.batches)
             .iter()
             .find(|b| b.id == batch_id)
@@ -153,16 +164,28 @@ impl DownloadManager {
             ));
         }
 
+        let base_dir = self.resolved_base_dir();
         let target_dir = PathBuf::from(&batch.target_dir);
-        ensure_dir_within_base(&self.resolved_base_dir(), &target_dir).map_err(|e| (400, e))?;
-        if !target_dir.is_dir() {
+        ensure_dir_within_or_equal_base(&base_dir, &target_dir).map_err(|e| (400, e))?;
+
+        let m3u8_path = batch
+            .m3u8_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| target_dir.join(m3u8_filename_for_playlist(&batch.playlist_name)));
+
+        if let Some(parent) = m3u8_path.parent() {
+            ensure_dir_within_or_equal_base(&base_dir, parent).map_err(|e| (400, e))?;
+        }
+        if !m3u8_path.is_file() {
             return Err((
                 404,
-                "Playlist folder no longer exists on disk".to_string(),
+                "Playlist .m3u8 file no longer exists on disk".to_string(),
             ));
         }
 
-        Ok((batch.playlist_name, target_dir))
+        Ok((batch.playlist_name, m3u8_path, base_dir))
     }
 
     pub fn start_batch(
@@ -198,8 +221,8 @@ impl DownloadManager {
         }
 
         let base_dir = self.resolved_base_dir();
-        let target_dir = if confined_to_base {
-            resolve_confined_playlist_dir(&base_dir, &playlist_name)?
+        let library_root = if confined_to_base {
+            base_dir
         } else if let Some(override_dir) = req
             .target_dir_override
             .as_deref()
@@ -208,15 +231,23 @@ impl DownloadManager {
         {
             PathBuf::from(override_dir)
         } else {
-            resolve_confined_playlist_dir(&base_dir, &playlist_name)?
+            base_dir
         };
 
-        if let Some(existing) = find_active_batch_for_dir(&lock_unpoisoned(&self.batches), &target_dir)
-        {
+        if let Some(existing) = find_active_batch_for_playlist(
+            &lock_unpoisoned(&self.batches),
+            &library_root,
+            &playlist_name,
+        ) {
             return Ok(existing.clone());
         }
 
         let batch_id = Uuid::new_v4().to_string();
+        let planned_m3u8_path = library_root
+            .join(m3u8_filename_for_playlist(&playlist_name))
+            .to_string_lossy()
+            .to_string();
+
         let track_states: Vec<DownloadTrackState> = unique_tracks
             .iter()
             .map(|t| DownloadTrackState {
@@ -231,14 +262,17 @@ impl DownloadManager {
                 speed: None,
                 eta: None,
                 error: None,
+                category: t.category.clone(),
+                promoted_from: None,
+                music_video_type: t.music_video_type,
             })
             .collect();
 
         let batch = DownloadBatchSnapshot {
             id: batch_id.clone(),
             playlist_name,
-            target_dir: target_dir.to_string_lossy().to_string(),
-            m3u8_path: None,
+            target_dir: library_root.to_string_lossy().to_string(),
+            m3u8_path: Some(planned_m3u8_path),
             append_mode: req.append_mode,
             replace_existing: req.replace_existing && !req.append_mode,
             owner_username,
@@ -268,13 +302,16 @@ impl DownloadManager {
 
         let ctx = BatchRunContext {
             batch_id,
-            target_dir,
+            library_root,
+            default_category: req.default_category,
             inputs: unique_tracks,
             storage: self.storage.clone(),
             tools: self.tools.clone(),
             batches: self.batches.clone(),
             cancel_map: self.cancel_map.clone(),
             active_pids: self.active_pids.clone(),
+            library_lock: self.library_lock.clone(),
+            in_flight_paths: self.in_flight_paths.clone(),
             tx: self.tx.clone(),
             on_update: self.on_update.clone(),
         };
@@ -321,12 +358,18 @@ impl DownloadManager {
             return Err("Batch is still running.".to_string());
         }
 
-        let target_dir = PathBuf::from(&existing.target_dir);
+        let library_root = PathBuf::from(&existing.target_dir);
         if confined_to_base {
-            ensure_dir_within_base(&self.resolved_base_dir(), &target_dir)?;
+            ensure_dir_within_or_equal_base(&self.resolved_base_dir(), &library_root)?;
         }
 
-        if find_active_batch_for_dir(&lock_unpoisoned(&self.batches), &target_dir).is_some() {
+        if find_active_batch_for_playlist(
+            &lock_unpoisoned(&self.batches),
+            &library_root,
+            &existing.playlist_name,
+        )
+        .is_some()
+        {
             return Err("A sync for this playlist is already running.".to_string());
         }
 
@@ -351,6 +394,8 @@ impl DownloadManager {
                 album: tr.album.clone(),
                 duration_sec: tr.duration_sec,
                 thumbnail_url: None,
+                category: tr.category.clone(),
+                music_video_type: tr.music_video_type,
             })
             .collect();
 
@@ -382,13 +427,16 @@ impl DownloadManager {
 
         let ctx = BatchRunContext {
             batch_id: batch_id.to_string(),
-            target_dir,
+            library_root,
+            default_category: None,
             inputs,
             storage: self.storage.clone(),
             tools: self.tools.clone(),
             batches: self.batches.clone(),
             cancel_map: self.cancel_map.clone(),
             active_pids: self.active_pids.clone(),
+            library_lock: self.library_lock.clone(),
+            in_flight_paths: self.in_flight_paths.clone(),
             tx: self.tx.clone(),
             on_update: self.on_update.clone(),
         };
@@ -444,15 +492,29 @@ impl DownloadManager {
 
 struct BatchRunContext {
     batch_id: String,
-    target_dir: PathBuf,
+    library_root: PathBuf,
+    default_category: Option<String>,
     inputs: Vec<DownloadTrackInput>,
     storage: AppStorage,
     tools: Arc<DownloadToolsManager>,
     batches: Arc<Mutex<Vec<DownloadBatchSnapshot>>>,
     cancel_map: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_pids: Arc<Mutex<HashSet<u32>>>,
+    library_lock: Arc<Mutex<()>>,
+    in_flight_paths: Arc<Mutex<HashSet<String>>>,
     tx: broadcast::Sender<DownloadBatchSnapshot>,
     on_update: Arc<Mutex<Option<DownloadUpdateCallback>>>,
+}
+
+struct InFlightPathGuard {
+    key: String,
+    set: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for InFlightPathGuard {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.set).remove(&self.key);
+    }
 }
 
 async fn run_batch_task(
@@ -489,8 +551,8 @@ async fn run_batch_task(
         return;
     }
 
-    if let Err(err) = tokio::fs::create_dir_all(&ctx.target_dir).await {
-        let msg = format!("Failed creating download folder: {err}");
+    if let Err(err) = tokio::fs::create_dir_all(&ctx.library_root).await {
+        let msg = format!("Failed creating library folder: {err}");
         update_batch(&ctx, |b| {
             b.status = DownloadBatchStatus::Failed;
             b.finished_at = Some(Utc::now().to_rfc3339());
@@ -501,14 +563,71 @@ async fn run_batch_task(
         return;
     }
 
-    let manifest = load_manifest(&ctx.target_dir);
-    let planned = plan_track_filenames(&ctx.target_dir, &ctx.inputs, &manifest);
+    let (planned, promoted_from_list) = {
+        let _guard = lock_unpoisoned(&ctx.library_lock);
+        let mut index = load_library_index(&ctx.library_root);
+        let mut index_dirty = sync_library_index_with_disk(&ctx.library_root, &mut index);
+        let mut planned = plan_library_tracks(
+            &ctx.library_root,
+            &ctx.inputs,
+            ctx.default_category.as_deref(),
+            &index,
+        );
+        let mut promoted_from_list: Vec<Option<String>> = vec![None; planned.len()];
+
+        for (idx, plan) in planned.iter_mut().enumerate() {
+            if let Some(old_rel) = plan.promote_from.clone() {
+                if let Some(primary_id) = plan.matched_primary_id.as_deref() {
+                    match promote_track_from_uncategorized(
+                        &ctx.library_root,
+                        &old_rel,
+                        &plan.relative_path,
+                        &plan.category,
+                        primary_id,
+                        &mut index,
+                    ) {
+                        Ok(_) => {
+                            promoted_from_list[idx] = Some(old_rel);
+                            index_dirty = true;
+                        }
+                        Err(_) => {
+                            // Fall back gracefully to reusing existing Uncategorized path
+                            plan.relative_path = old_rel.clone();
+                            plan.category = "Uncategorized".to_string();
+                            plan.stem = Path::new(&old_rel)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&plan.stem)
+                                .to_string();
+                            plan.promote_from = None;
+                        }
+                    }
+                }
+            }
+            if let Some(primary_id) = plan.matched_primary_id.as_deref() {
+                if primary_id != plan.video_id && !index.tracks.contains_key(&plan.video_id) {
+                    index
+                        .video_id_aliases
+                        .insert(plan.video_id.clone(), primary_id.to_string());
+                    index_dirty = true;
+                }
+            }
+        }
+
+        if index_dirty {
+            let _ = save_library_index_atomic(&ctx.library_root, &index);
+        }
+
+        (planned, promoted_from_list)
+    };
 
     update_batch(&ctx, |b| {
         b.status = DownloadBatchStatus::Running;
         for (idx, plan) in planned.iter().enumerate() {
             if let Some(tr) = b.tracks.get_mut(idx) {
-                tr.filename = plan.filename.clone();
+                tr.filename = plan.relative_path.clone();
+                tr.category = Some(plan.category.clone());
+                tr.promoted_from = promoted_from_list.get(idx).cloned().flatten();
                 let should_run = only_indices
                     .as_ref()
                     .is_none_or(|set| set.contains(&idx));
@@ -547,9 +666,13 @@ async fn run_batch_task(
         let sem_ref = sem.clone();
         let tools_clone = tool_paths.clone();
         let cookies_clone = cookies_path.clone();
-        let target_dir = ctx.target_dir.clone();
+        let library_root = ctx.library_root.clone();
+        let category_dir = plan.category.clone();
+        let rel_path = plan.relative_path.clone();
         let video_id = plan.video_id.clone();
         let stem = plan.stem.clone();
+        let input_track = ctx.inputs.get(idx).cloned();
+        let in_flight_paths = ctx.in_flight_paths.clone();
         let mut rx_cancel = cancel_rx.clone();
         let batches_ref = ctx.batches.clone();
         let batch_id = ctx.batch_id.clone();
@@ -571,6 +694,69 @@ async fn run_batch_task(
                     idx,
                     |tr| {
                         tr.status = DownloadTrackStatus::Canceled;
+                    },
+                );
+                return;
+            }
+
+            let in_flight_key = rel_path.to_ascii_lowercase();
+            let _flight_guard = loop {
+                {
+                    let mut set = lock_unpoisoned(&in_flight_paths);
+                    if set.insert(in_flight_key.clone()) {
+                        break InFlightPathGuard {
+                            key: in_flight_key.clone(),
+                            set: in_flight_paths.clone(),
+                        };
+                    }
+                }
+                tokio::select! {
+                    _ = rx_cancel.changed() => {
+                        update_track_in_batch(
+                            &batches_ref,
+                            &tx,
+                            &on_update,
+                            &batch_id,
+                            idx,
+                            |tr| {
+                                tr.status = DownloadTrackStatus::Canceled;
+                            },
+                        );
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            };
+
+            let target_dir = library_root.join(&category_dir);
+            if let Err(err) = tokio::fs::create_dir_all(&target_dir).await {
+                update_track_in_batch(
+                    &batches_ref,
+                    &tx,
+                    &on_update,
+                    &batch_id,
+                    idx,
+                    |tr| {
+                        tr.status = DownloadTrackStatus::Failed;
+                        tr.error = Some(format!("Failed creating category folder: {err}"));
+                    },
+                );
+                return;
+            }
+
+            if target_dir.join(format!("{stem}.opus")).is_file() {
+                update_track_in_batch(
+                    &batches_ref,
+                    &tx,
+                    &on_update,
+                    &batch_id,
+                    idx,
+                    |tr| {
+                        tr.status = DownloadTrackStatus::SkippedExisting;
+                        tr.percent = 100.0;
+                        tr.speed = None;
+                        tr.eta = None;
+                        tr.error = None;
                     },
                 );
                 return;
@@ -657,6 +843,21 @@ async fn run_batch_task(
 
             match outcome {
                 TrackOutcome::Completed => {
+                    if let Some(ref tr_in) = input_track {
+                        if tr_in
+                            .music_video_type
+                            .is_some_and(|m| m != MusicVideoType::Atv)
+                        {
+                            let opus_path = target_dir.join(format!("{stem}.opus"));
+                            normalize_non_atv_opus_metadata(
+                                &tools_clone.ffmpeg_dir,
+                                &opus_path,
+                                &tr_in.artist,
+                                &tr_in.title,
+                            )
+                            .await;
+                        }
+                    }
                     update_track_in_batch(
                         &batches_ref,
                         &tx,
@@ -776,52 +977,96 @@ fn finalize_manifest_and_m3u8(ctx: &BatchRunContext, was_canceled: bool) {
         return;
     };
 
-    let mut manifest = load_manifest(&ctx.target_dir);
-    let mut m3u_entries = Vec::new();
+    let m3u8_path = {
+        let _guard = lock_unpoisoned(&ctx.library_lock);
+        let mut index = load_library_index(&ctx.library_root);
+        let mut m3u_entries = Vec::new();
 
-    for tr in &snapshot.tracks {
-        if tr.status.is_terminal_success() && !tr.filename.is_empty() {
-            let full_path = ctx.target_dir.join(&tr.filename);
-            if full_path.is_file() {
-                manifest.tracks.insert(
-                    tr.video_id.clone(),
-                    ManifestTrackEntry {
-                        filename: tr.filename.clone(),
-                        title: tr.title.clone(),
-                        artist: tr.artist.clone(),
-                        album: tr.album.clone(),
-                        duration_sec: tr.duration_sec,
-                    },
-                );
-                m3u_entries.push(M3uEntry {
-                    filename: tr.filename.clone(),
-                    title: tr.title.clone(),
-                    artist: tr.artist.clone(),
-                    duration_sec: tr.duration_sec,
-                });
+        for tr in &snapshot.tracks {
+            if tr.status.is_terminal_success() && !tr.filename.is_empty() {
+                let rel_path = normalize_rel_path(&tr.filename);
+                if let Ok(full_path) = resolve_confined_file_in_base(&ctx.library_root, &rel_path) {
+                    if full_path.is_file() {
+                        let cat = tr.category.clone().unwrap_or_else(|| {
+                            Path::new(&rel_path)
+                                .parent()
+                                .map(|p| normalize_rel_path(&p.to_string_lossy()))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "Uncategorized".to_string())
+                        });
+                        let dedup_key = compute_track_dedup_key(&tr.artist, &tr.title);
+                        let primary_key = index
+                            .video_id_aliases
+                            .get(&tr.video_id)
+                            .cloned()
+                            .unwrap_or_else(|| tr.video_id.clone());
+
+                        // Avoid creating duplicate entries if indexed under a disk: key
+                        let existing_by_path = index
+                            .tracks
+                            .iter()
+                            .find(|(_, e)| {
+                                normalize_rel_path(&e.relative_path)
+                                    .eq_ignore_ascii_case(&rel_path)
+                            })
+                            .map(|(k, _)| k.clone());
+
+                        let target_key = if index.tracks.contains_key(&primary_key) {
+                            primary_key
+                        } else if let Some(disk_key) = existing_by_path {
+                            if disk_key.starts_with("disk:") {
+                                index.tracks.remove(&disk_key);
+                                tr.video_id.clone()
+                            } else {
+                                if disk_key != tr.video_id {
+                                    index
+                                        .video_id_aliases
+                                        .insert(tr.video_id.clone(), disk_key.clone());
+                                }
+                                disk_key
+                            }
+                        } else {
+                            tr.video_id.clone()
+                        };
+
+                        index.tracks.insert(
+                            target_key,
+                            LibraryTrackEntry {
+                                relative_path: rel_path.clone(),
+                                category: cat,
+                                title: tr.title.clone(),
+                                artist: tr.artist.clone(),
+                                album: tr.album.clone(),
+                                duration_sec: tr.duration_sec,
+                                dedup_key,
+                            },
+                        );
+
+                        m3u_entries.push(M3uEntry {
+                            filename: rel_path,
+                            title: tr.title.clone(),
+                            artist: tr.artist.clone(),
+                            duration_sec: tr.duration_sec,
+                        });
+                    }
+                }
             }
         }
-    }
 
-    if !was_canceled && snapshot.replace_existing && !snapshot.append_mode && !m3u_entries.is_empty()
-    {
-        let kept: HashSet<String> = m3u_entries.iter().map(|e| e.filename.clone()).collect();
-        prune_orphaned_opus_files(&ctx.target_dir, &kept, &mut manifest);
-    }
+        let _ = save_library_index_atomic(&ctx.library_root, &index);
 
-    let _ = save_manifest_atomic(&ctx.target_dir, &manifest);
-
-    let m3u8_path = if !m3u_entries.is_empty() {
-        write_m3u8_atomic(
-            &ctx.target_dir,
-            &snapshot.playlist_name,
-            &m3u_entries,
-            snapshot.append_mode,
-        )
-        .ok()
-        .map(|p| p.to_string_lossy().to_string())
-    } else {
-        None
+        if !m3u_entries.is_empty() {
+            write_m3u8_atomic(
+                &ctx.library_root,
+                &snapshot.playlist_name,
+                &m3u_entries,
+                snapshot.append_mode,
+            )
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+        } else {
+            None
+        }
     };
 
     update_batch(ctx, |b| {
@@ -1152,6 +1397,92 @@ fn cleanup_partial_files(target_dir: &Path, stem: &str) {
     }
 }
 
+async fn normalize_non_atv_opus_metadata(
+    ffmpeg_dir: &Path,
+    opus_path: &Path,
+    clean_artist: &str,
+    clean_title: &str,
+) {
+    if !opus_path.is_file() {
+        return;
+    }
+    let ffmpeg_bin = {
+        #[cfg(target_os = "windows")]
+        {
+            ffmpeg_dir.join("ffmpeg.exe")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            ffmpeg_dir.join("ffmpeg")
+        }
+    };
+    if !ffmpeg_bin.is_file() {
+        return;
+    }
+    let artist = clean_artist.trim();
+    let title = clean_title.trim();
+    if artist.is_empty() || title.is_empty() {
+        return;
+    }
+
+    let tmp_path = opus_path.with_file_name(format!(
+        ".ytm-meta-{}.opus",
+        Uuid::new_v4()
+    ));
+
+    let mut cmd = Command::new(&ffmpeg_bin);
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+    ])
+    .arg(opus_path)
+    .args([
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-metadata",
+        &format!("title={title}"),
+        "-metadata",
+        &format!("artist={artist}"),
+        "-metadata",
+        &format!("album_artist={artist}"),
+        "-metadata",
+        "album=",
+    ])
+    .arg(&tmp_path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let ok = cmd
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+        && tokio::fs::metadata(&tmp_path)
+            .await
+            .is_ok_and(|m| m.len() > 0);
+
+    if ok {
+        if tokio::fs::rename(&tmp_path, opus_path).await.is_err() {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = tokio::fs::remove_file(opus_path).await;
+                let _ = tokio::fs::rename(&tmp_path, opus_path).await;
+            }
+        }
+    }
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+}
+
 pub(crate) fn build_ytdlp_args(
     video_id: &str,
     target_dir: &Path,
@@ -1345,28 +1676,40 @@ mod tests {
             make_batch("b1", "/music/Mix (@hubert17)", DownloadBatchStatus::Completed),
             make_batch("b2", "/music/Mix (@hubert17)", DownloadBatchStatus::Canceled),
         ];
-        assert!(find_active_batch_for_dir(&finished, Path::new("/music/Mix (@hubert17)")).is_none());
+        assert!(find_active_batch_for_playlist(&finished, Path::new("/music/Mix (@hubert17)"), "Mix (@hubert17)").is_none());
 
         let active = vec![
             make_batch("b1", "/music/Mix (@hubert17)", DownloadBatchStatus::Completed),
             make_batch("b3", "/music/mix (@hubert17)", DownloadBatchStatus::Running),
         ];
-        let hit = find_active_batch_for_dir(&active, Path::new("/music/Mix (@hubert17)")).unwrap();
+        let hit = find_active_batch_for_playlist(&active, Path::new("/music/Mix (@hubert17)"), "Mix (@hubert17)").unwrap();
         assert_eq!(hit.id, "b3");
+
+        // Two distinct playlists on the same library root should NOT collide
+        let root_batches = vec![make_batch("b4", "/music", DownloadBatchStatus::Running)];
+        assert!(find_active_batch_for_playlist(&root_batches, Path::new("/music"), "Other (@hubert17)").is_none());
     }
 
     #[test]
-    fn build_playlist_zip_wraps_folder_and_excludes_dotfiles() {
-        let dir = std::env::temp_dir().join(format!("ytm-deck-zip-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("01 - Track.opus"), b"fake-opus-bytes").unwrap();
-        std::fs::write(dir.join("My Mix.m3u8"), b"#EXTM3U\n01 - Track.opus\n").unwrap();
-        std::fs::write(dir.join(".ytm-deck-manifest.json"), b"{}").unwrap();
-        std::fs::write(dir.join(".DS_Store"), b"junk").unwrap();
-        std::fs::write(dir.join("temp.part"), b"partial").unwrap();
+    fn build_playlist_zip_wraps_referenced_tracks_only_and_rewrites_m3u8() {
+        let base = std::env::temp_dir().join(format!("ytm-deck-zip-test-{}", Uuid::new_v4()));
+        let cat_dir = base.join("1980s/Silver_slow");
+        let other_dir = base.join("1990s/Bronze_upbeat");
+        std::fs::create_dir_all(&cat_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        std::fs::write(cat_dir.join("01 - Track.opus"), b"fake-opus-bytes").unwrap();
+        std::fs::write(other_dir.join("Unrelated - Song.opus"), b"other").unwrap();
+        let m3u_path = base.join("My Mix.m3u8");
+        std::fs::write(
+            &m3u_path,
+            b"#EXTM3U\n#PLAYLIST:My Mix\n#EXTINF:210,Artist - Track\n1980s/Silver_slow/01 - Track.opus\n",
+        )
+        .unwrap();
+        std::fs::write(base.join(".ytm-deck-library.json"), b"{}").unwrap();
 
         let (zip_path, zip_filename, size_bytes) =
-            build_playlist_zip_to_temp_file("My Mix", &dir).unwrap();
+            build_playlist_zip_to_temp_file("My Mix", &m3u_path, &base).unwrap();
         assert_eq!(zip_filename, "My Mix.zip");
         assert!(size_bytes > 0);
 
@@ -1392,31 +1735,58 @@ mod tests {
             assert_eq!(entry.compression(), zip::CompressionMethod::Stored);
             let mut buf = Vec::new();
             std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
-            assert_eq!(buf, b"#EXTM3U\n01 - Track.opus\n");
+            let txt = String::from_utf8(buf).unwrap();
+            assert!(txt.contains("01 - Track.opus"));
+            assert!(!txt.contains("1980s/Silver_slow/"));
         }
 
         let _ = std::fs::remove_file(&zip_path);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn build_playlist_zip_errors_when_no_eligible_files() {
-        let dir = std::env::temp_dir().join(format!("ytm-deck-zip-empty-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(".ytm-deck-manifest.json"), b"{}").unwrap();
+        let base = std::env::temp_dir().join(format!("ytm-deck-zip-empty-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let m3u_path = base.join("Empty Mix.m3u8");
+        std::fs::write(&m3u_path, b"#EXTM3U\n").unwrap();
 
-        let err = build_playlist_zip_to_temp_file("Empty Mix", &dir).unwrap_err();
+        let err = build_playlist_zip_to_temp_file("Empty Mix", &m3u_path, &base).unwrap_err();
         assert!(err.contains("No downloadable files"));
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
-/// Package all eligible files inside `target_dir` (tracks + `.m3u8`, excluding dotfiles and
-/// partial temp files) under a top-level `<playlist>/` directory inside a STORE-mode ZIP file.
+fn disambiguate_zip_basename(raw_name: &str, used_lower: &mut HashSet<String>) -> String {
+    let sanitized = sanitize_path_component(raw_name, 180);
+    if used_lower.insert(sanitized.to_ascii_lowercase()) {
+        return sanitized;
+    }
+    let path = Path::new(&sanitized);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("track");
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("opus");
+    for n in 2u32..=999 {
+        let cand = format!("{stem} ({n}).{ext}");
+        if used_lower.insert(cand.to_ascii_lowercase()) {
+            return cand;
+        }
+    }
+    format!("{stem} ({}).{ext}", Uuid::new_v4())
+}
+
+/// Package all `.opus` files referenced by `m3u8_path` (confined inside `base_dir`) plus a
+/// self-contained flat `<playlist>.m3u8` under `<playlist>/` inside a STORE-mode ZIP file.
 pub fn build_playlist_zip_to_temp_file(
     playlist_name: &str,
-    target_dir: &Path,
+    m3u8_path: &Path,
+    base_dir: &Path,
 ) -> Result<(PathBuf, String, u64), String> {
     use std::io::Write;
 
@@ -1427,36 +1797,72 @@ pub fn build_playlist_zip_to_temp_file(
         sanitized
     };
 
-    let entries_iter = std::fs::read_dir(target_dir)
-        .map_err(|e| format!("Failed to read playlist directory: {e}"))?;
+    let m3u_raw = std::fs::read_to_string(m3u8_path)
+        .map_err(|e| format!("Failed reading playlist .m3u8: {e}"))?;
+    let m3u_dir = m3u8_path
+        .parent()
+        .ok_or_else(|| "Invalid playlist .m3u8 parent directory".to_string())?;
+    let parsed_entries = parse_existing_m3u8(&m3u_raw);
 
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for entry_res in entries_iter {
-        let Ok(entry) = entry_res else {
+    let mut used_basenames: HashSet<String> = HashSet::new();
+    let mut files: Vec<(String, PathBuf, M3uEntry)> = Vec::new();
+
+    for entry in parsed_entries {
+        let rel = normalize_rel_path(&entry.filename);
+        if rel.is_empty() {
+            continue;
+        }
+        let Ok(resolved_abs) = resolve_confined_file_in_base(m3u_dir, &rel) else {
             continue;
         };
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        if ensure_dir_within_or_equal_base(base_dir, resolved_abs.parent().unwrap_or(base_dir)).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&resolved_abs) else {
             continue;
         };
         if !meta.file_type().is_file() {
             continue;
         }
-        let file_name = entry.file_name().to_string_lossy().to_string();
-        if file_name.starts_with('.') {
+        let raw_basename = resolved_abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("track.opus");
+        if raw_basename.starts_with('.') {
             continue;
         }
-        let lower = file_name.to_ascii_lowercase();
-        if lower.ends_with(".part") || lower.ends_with(".ytdl") || lower.ends_with(".tmp") {
-            continue;
-        }
-        files.push((file_name, path));
+        let zip_basename = disambiguate_zip_basename(raw_basename, &mut used_basenames);
+        files.push((
+            zip_basename.clone(),
+            resolved_abs,
+            M3uEntry {
+                filename: zip_basename,
+                title: entry.title,
+                artist: entry.artist,
+                duration_sec: entry.duration_sec,
+            },
+        ));
     }
 
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
     if files.is_empty() {
-        return Err("No downloadable files found in playlist folder".to_string());
+        return Err("No downloadable files found for playlist".to_string());
+    }
+
+    let mut flat_m3u = String::from("#EXTM3U\n");
+    let clean_playlist = playlist_name.replace(['\r', '\n'], " ").trim().to_string();
+    if !clean_playlist.is_empty() {
+        flat_m3u.push_str(&format!("#PLAYLIST:{clean_playlist}\n"));
+    }
+    for (_, _, e) in &files {
+        let dur = e.duration_sec.map(|d| d as i64).unwrap_or(-1);
+        let label = if e.artist.trim().is_empty() {
+            e.title.trim().to_string()
+        } else if e.title.trim().is_empty() {
+            e.artist.trim().to_string()
+        } else {
+            format!("{} - {}", e.artist.trim(), e.title.trim())
+        };
+        flat_m3u.push_str(&format!("#EXTINF:{dur},{label}\n{}\n", e.filename));
     }
 
     let temp_path = std::env::temp_dir().join(format!("ytm-deck-archive-{}.zip", Uuid::new_v4()));
@@ -1468,16 +1874,24 @@ pub fn build_playlist_zip_to_temp_file(
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
 
-        for (file_name, file_path) in &files {
-            let entry_name = format!("{folder_stem}/{file_name}");
+        for (zip_basename, file_path, _) in &files {
+            let entry_name = format!("{folder_stem}/{zip_basename}");
             zip_writer
                 .start_file(&entry_name, options)
                 .map_err(|e| format!("Failed to add ZIP entry {entry_name}: {e}"))?;
             let mut src = std::fs::File::open(file_path)
-                .map_err(|e| format!("Failed to read {file_name}: {e}"))?;
+                .map_err(|e| format!("Failed to read {zip_basename}: {e}"))?;
             std::io::copy(&mut src, &mut zip_writer)
-                .map_err(|e| format!("Failed to write {file_name} into ZIP: {e}"))?;
+                .map_err(|e| format!("Failed to write {zip_basename} into ZIP: {e}"))?;
         }
+
+        let m3u_entry_name = format!("{folder_stem}/{}.m3u8", folder_stem);
+        zip_writer
+            .start_file(&m3u_entry_name, options)
+            .map_err(|e| format!("Failed to add ZIP playlist {m3u_entry_name}: {e}"))?;
+        zip_writer
+            .write_all(flat_m3u.as_bytes())
+            .map_err(|e| format!("Failed to write ZIP playlist {m3u_entry_name}: {e}"))?;
 
         let mut finished = zip_writer
             .finish()

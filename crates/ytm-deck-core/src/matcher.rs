@@ -55,6 +55,20 @@ fn remaster_hint_regex() -> &'static Regex {
     })
 }
 
+fn video_noise_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)[\(\[](?:[^)\]]*(?:official\s*(?:music\s*)?video|music\s*video|official\s*lyric\s*video|lyric\s*video|with\s*lyrics|lyrics?|official\s*audio|audio|\bhd\b|\bhq\b|\b4k\b|\bmv\b)[^)\]]*)[\)\]]",
+        )
+        .expect("valid video noise tag regex")
+    })
+}
+
+fn strip_video_noise_tags(raw: &str) -> String {
+    video_noise_tag_regex().replace_all(raw, " ").into_owned()
+}
+
 pub fn normalize_for_similarity(raw: &str, strip_studio_tags: bool) -> String {
     let mut s = raw.to_lowercase();
     s = feat_regex().replace_all(&s, " ").into_owned();
@@ -213,6 +227,8 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
             top_rejected: None,
             included: false,
             from_cache: false,
+            category: line.category.clone(),
+            video_alternatives: vec![],
         };
     }
 
@@ -232,6 +248,8 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
             top_rejected: None,
             included: false,
             from_cache: false,
+            category: line.category.clone(),
+            video_alternatives: vec![],
         };
     }
 
@@ -251,6 +269,8 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
             top_rejected: None,
             included: false,
             from_cache: false,
+            category: line.category.clone(),
+            video_alternatives: vec![],
         };
     }
 
@@ -276,6 +296,8 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
                     thumbnail_url: raw_cand.thumbnail_url.clone(),
                     music_video_type: raw_cand.music_video_type,
                     reason: reason.human_message(),
+                    view_count: raw_cand.view_count,
+                    view_count_text: raw_cand.view_count_text.clone(),
                 });
             }
             continue;
@@ -301,6 +323,8 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
                     thumbnail_url: raw_cand.thumbnail_url.clone(),
                     music_video_type: raw_cand.music_video_type,
                     reason: reason.human_message(),
+                    view_count: raw_cand.view_count,
+                    view_count_text: raw_cand.view_count_text.clone(),
                 });
             }
             continue;
@@ -328,6 +352,8 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
                         artist_score * 100.0,
                         title_score * 100.0
                     ),
+                    view_count: raw_cand.view_count,
+                    view_count_text: raw_cand.view_count_text.clone(),
                 });
             }
             continue;
@@ -352,6 +378,8 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
             is_topic_channel: false,
             auto_generated_verified: None,
             confidence,
+            view_count: raw_cand.view_count,
+            view_count_text: raw_cand.view_count_text.clone(),
         });
     }
 
@@ -371,6 +399,8 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
             top_rejected,
             included: false,
             from_cache: false,
+            category: line.category.clone(),
+            video_alternatives: vec![],
         };
     }
 
@@ -401,7 +431,136 @@ pub fn match_track(line: &ParsedTrackLine, candidates: &[RawInnerTubeTrack]) -> 
         top_rejected: None,
         included: true,
         from_cache: false,
+        category: line.category.clone(),
+        video_alternatives: vec![],
     }
+}
+
+fn split_candidate_artist_title(clean_title: &str) -> Option<(&str, &str)> {
+    for sep in [" - ", " – ", " — "] {
+        if let Some((left, right)) = clean_title.split_once(sep) {
+            let l = left.trim();
+            let r = right.trim();
+            if !l.is_empty() && !r.is_empty() {
+                return Some((l, r));
+            }
+        }
+    }
+    None
+}
+
+pub fn rank_video_alternatives(
+    line: &ParsedTrackLine,
+    candidates: &[RawInnerTubeTrack],
+) -> Vec<TrackCandidate> {
+    if line.warning.is_some() || candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let norm_input_artist = normalize_for_similarity(&line.artist, false);
+    let norm_input_title = normalize_for_similarity(&line.title, true);
+    if norm_input_artist.is_empty() || norm_input_title.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranked: Vec<(f32, TrackCandidate)> = Vec::new();
+
+    for raw_cand in candidates {
+        if raw_cand.music_video_type == MusicVideoType::Atv {
+            continue;
+        }
+
+        let combined_text = format!(
+            "{} {}",
+            raw_cand.title,
+            raw_cand.album.as_deref().unwrap_or("")
+        );
+        if find_banned_keyword(&combined_text, &line.allowed_modifiers).is_some() {
+            continue;
+        }
+
+        let cleaned_cand_title = strip_video_noise_tags(&raw_cand.title);
+        let norm_cand_title = normalize_for_similarity(&cleaned_cand_title, true);
+        let direct_artist = best_artist_similarity(&norm_input_artist, &raw_cand.artists);
+        let direct_title = similarity_score(&norm_input_title, &norm_cand_title);
+
+        let (mut artist_score, mut title_score) = (direct_artist, direct_title);
+
+        // Handle UGC lyric uploads like title "Artist - Title (Lyrics)" uploaded by a lyrics channel
+        if let Some((cand_left, cand_right)) = split_candidate_artist_title(&cleaned_cand_title) {
+            let split_artist = similarity_score(
+                &norm_input_artist,
+                &normalize_for_similarity(cand_left, false),
+            );
+            let split_title = similarity_score(
+                &norm_input_title,
+                &normalize_for_similarity(cand_right, true),
+            );
+            if (split_artist + split_title) > (artist_score + title_score) {
+                artist_score = split_artist;
+                title_score = split_title;
+            }
+        } else if norm_cand_title.contains(&norm_input_artist)
+            && norm_cand_title.contains(&norm_input_title)
+        {
+            artist_score = artist_score.max(0.85);
+            title_score = title_score.max(0.85);
+        }
+
+        if title_score < 0.65 || artist_score < 0.55 {
+            continue;
+        }
+
+        let confidence = (0.50 * title_score + 0.50 * artist_score).clamp(0.0, 1.0);
+        let view_boost = ((raw_cand.view_count.unwrap_or(0) as f32) + 1.0).log10() * 0.04;
+        let lower_title = raw_cand.title.to_ascii_lowercase();
+        let type_bonus = if raw_cand.music_video_type == MusicVideoType::Omv
+            || lower_title.contains("lyric")
+        {
+            0.05
+        } else {
+            0.0
+        };
+        let rank_score = confidence + view_boost + type_bonus;
+
+        ranked.push((
+            rank_score,
+            TrackCandidate {
+                video_id: raw_cand.video_id.clone(),
+                title: raw_cand.title.clone(),
+                artists: raw_cand.artists.clone(),
+                album: raw_cand.album.clone(),
+                duration_sec: raw_cand.duration_sec,
+                thumbnail_url: raw_cand.thumbnail_url.clone(),
+                is_explicit: raw_cand.is_explicit,
+                music_video_type: raw_cand.music_video_type,
+                channel_title: None,
+                is_topic_channel: false,
+                auto_generated_verified: None,
+                confidence,
+                view_count: raw_cand.view_count,
+                view_count_text: raw_cand.view_count_text.clone(),
+            },
+        ));
+    }
+
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.view_count.unwrap_or(0).cmp(&a.1.view_count.unwrap_or(0)))
+    });
+
+    let mut seen_ids = HashSet::new();
+    let mut out = Vec::new();
+    for (_, cand) in ranked {
+        if seen_ids.insert(cand.video_id.clone()) {
+            out.push(cand);
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -425,6 +584,8 @@ mod tests {
             thumbnail_url: None,
             is_explicit: false,
             music_video_type: mtype,
+            view_count: None,
+            view_count_text: None,
         }
     }
 
@@ -511,5 +672,44 @@ mod tests {
         let row = match_track(&line, &cands);
         assert_eq!(row.status, RowStatus::Skipped);
         assert!(matches!(row.skip_reason, Some(SkipReason::LowSimilarity)));
+    }
+
+    #[test]
+    fn rank_video_alternatives_prefers_high_view_omv_and_ugc_lyrics_and_rejects_karaoke() {
+        let line = parse_single_line(1, "Ric Segreto - Don't Know What To Do").unwrap();
+        let mut mv_low = make_raw(
+            "mv_low",
+            "Don't Know What To Do (Official Video)",
+            "Ric Segreto",
+            None,
+            MusicVideoType::Omv,
+        );
+        mv_low.view_count = Some(50_000);
+        mv_low.view_count_text = Some("50K views".to_string());
+
+        let mut lyrics_high = make_raw(
+            "lyrics_high",
+            "Ric Segreto - Don't Know What To Do (Lyrics)",
+            "OPM Lyrics Hub",
+            None,
+            MusicVideoType::Ugc,
+        );
+        lyrics_high.view_count = Some(12_000_000);
+        lyrics_high.view_count_text = Some("12M views".to_string());
+
+        let mut karaoke = make_raw(
+            "karaoke_1",
+            "Don't Know What To Do (Karaoke Version)",
+            "Ric Segreto",
+            None,
+            MusicVideoType::Ugc,
+        );
+        karaoke.view_count = Some(99_000_000);
+
+        let ranked = rank_video_alternatives(&line, &[mv_low, karaoke, lyrics_high]);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].video_id, "lyrics_high");
+        assert_eq!(ranked[0].view_count_text.as_deref(), Some("12M views"));
+        assert_eq!(ranked[1].video_id, "mv_low");
     }
 }
