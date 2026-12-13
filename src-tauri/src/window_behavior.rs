@@ -1,13 +1,13 @@
 use tauri::WebviewWindow;
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerticalWindowState {
     pub y: i32,
     pub inner_height: u32,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerticalToggleResult {
     pub next_y: i32,
@@ -15,12 +15,12 @@ pub struct VerticalToggleResult {
     pub saved_restore: Option<VerticalWindowState>,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 const VERTICAL_MATCH_TOLERANCE_PX: i32 = 8;
 
 /// Compute the next vertical position/height for a vertical-only maximize toggle,
 /// keeping the window's horizontal X coordinate and width unchanged.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn compute_vertical_maximize_toggle(
     outer_y: i32,
     outer_height: u32,
@@ -56,8 +56,8 @@ pub fn compute_vertical_maximize_toggle(
     }
 }
 
-pub(crate) fn install_titlebar_vertical_maximize(window: &WebviewWindow) {
-    platform::install(window);
+pub(crate) fn setup_main_window(window: &WebviewWindow) {
+    platform::setup(window);
 }
 
 #[cfg(target_os = "windows")]
@@ -78,14 +78,16 @@ mod platform {
         restore_state: Arc<Mutex<Option<VerticalWindowState>>>,
     }
 
-    fn toggle_vertical_maximize(app: &AppHandle, restore_state: &Mutex<Option<VerticalWindowState>>) {
-        let Some(win) = app.get_webview_window("main") else {
-            return;
-        };
+    fn apply_vertical_maximize(win: &WebviewWindow, restore_state: &Mutex<Option<VerticalWindowState>>) {
         if win.is_maximized().unwrap_or(false) {
             let _ = win.unmaximize();
         }
-        let Ok(Some(monitor)) = win.current_monitor() else {
+        let Some(monitor) = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| win.primary_monitor().ok().flatten())
+        else {
             return;
         };
         let work_area = monitor.work_area();
@@ -112,6 +114,13 @@ mod platform {
 
         let _ = win.set_position(PhysicalPosition::new(outer_pos.x, res.next_y));
         let _ = win.set_size(PhysicalSize::new(inner_size.width, res.next_inner_height));
+    }
+
+    fn toggle_vertical_maximize(app: &AppHandle, restore_state: &Mutex<Option<VerticalWindowState>>) {
+        let Some(win) = app.get_webview_window("main") else {
+            return;
+        };
+        apply_vertical_maximize(&win, restore_state);
     }
 
     unsafe extern "system" fn titlebar_subclass_proc(
@@ -144,13 +153,16 @@ mod platform {
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 
-    pub(super) fn install(window: &WebviewWindow) {
+    pub(super) fn setup(window: &WebviewWindow) {
+        let restore_state = Arc::new(Mutex::new(None));
+        apply_vertical_maximize(window, &restore_state);
+
         let Ok(hwnd) = window.hwnd() else {
             return;
         };
         let ctx = Box::new(SubclassContext {
             app: window.app_handle().clone(),
-            restore_state: Arc::new(Mutex::new(None)),
+            restore_state,
         });
         let raw = Box::into_raw(ctx);
         let ok = unsafe {
@@ -185,6 +197,13 @@ mod platform {
         ) -> Bool;
     }
 
+    pub(super) fn vertical_maximize_rect(current: NSRect, visible: NSRect) -> NSRect {
+        NSRect::new(
+            NSPoint::new(current.origin.x, visible.origin.y),
+            NSSize::new(current.size.width, visible.size.height),
+        )
+    }
+
     unsafe extern "C" fn window_will_use_standard_frame(
         _this: *mut AnyObject,
         _cmd: Sel,
@@ -192,15 +211,12 @@ mod platform {
         new_frame: NSRect,
     ) -> NSRect {
         let current: NSRect = msg_send![window, frame];
-        NSRect::new(
-            NSPoint::new(current.origin.x, new_frame.origin.y),
-            NSSize::new(current.size.width, new_frame.size.height),
-        )
+        vertical_maximize_rect(current, new_frame)
     }
 
     static INSTALL_ONCE: Once = Once::new();
 
-    pub(super) fn install(window: &WebviewWindow) {
+    pub(super) fn setup(window: &WebviewWindow) {
         let Ok(ns_win_ptr) = window.ns_window() else {
             return;
         };
@@ -226,14 +242,63 @@ mod platform {
             );
             let _ = class_addMethod(delegate_cls, sel, imp, types);
         });
+
+        unsafe {
+            let ns_win = ns_win_ptr as *mut AnyObject;
+            let mut screen: *const AnyObject = msg_send![ns_win, screen];
+            if screen.is_null() {
+                if let Some(ns_screen_cls) = AnyClass::get(c"NSScreen") {
+                    screen = msg_send![ns_screen_cls, mainScreen];
+                }
+            }
+            if !screen.is_null() {
+                let visible: NSRect = msg_send![screen, visibleFrame];
+                if visible.size.height > 0.0 {
+                    let current: NSRect = msg_send![ns_win, frame];
+                    let target = vertical_maximize_rect(current, visible);
+                    let _: () = msg_send![ns_win, setFrame: target, display: Bool::YES];
+                }
+            }
+        }
     }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
-    use tauri::WebviewWindow;
+    use super::compute_vertical_maximize_toggle;
+    use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow};
 
-    pub(super) fn install(_window: &WebviewWindow) {}
+    pub(super) fn setup(window: &WebviewWindow) {
+        let Some(monitor) = window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| window.primary_monitor().ok().flatten())
+        else {
+            return;
+        };
+        let work_area = monitor.work_area();
+        let Ok(outer_pos) = window.outer_position() else {
+            return;
+        };
+        let Ok(outer_size) = window.outer_size() else {
+            return;
+        };
+        let Ok(inner_size) = window.inner_size() else {
+            return;
+        };
+
+        let res = compute_vertical_maximize_toggle(
+            outer_pos.y,
+            outer_size.height,
+            inner_size.height,
+            work_area.position.y,
+            work_area.size.height,
+            None,
+        );
+        let _ = window.set_position(PhysicalPosition::new(outer_pos.x, res.next_y));
+        let _ = window.set_size(PhysicalSize::new(inner_size.width, res.next_inner_height));
+    }
 }
 
 #[cfg(test)]
@@ -282,5 +347,39 @@ mod tests {
                 inner_height: 780,
             })
         );
+    }
+
+    #[test]
+    fn initial_load_maximizes_height_respecting_nonzero_work_area_offset() {
+        let on_load = compute_vertical_maximize_toggle(120, 880, 840, 48, 1032, None);
+        assert_eq!(on_load.next_y, 48);
+        assert_eq!(on_load.next_inner_height, 992);
+        assert_eq!(
+            on_load.saved_restore,
+            Some(VerticalWindowState {
+                y: 120,
+                inner_height: 840,
+            })
+        );
+
+        let already_full_without_restore =
+            compute_vertical_maximize_toggle(48, 1032, 992, 48, 1032, None);
+        assert_eq!(already_full_without_restore.next_y, 48);
+        assert_eq!(already_full_without_restore.next_inner_height, 992);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_vertical_maximize_rect_preserves_x_and_width() {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+        let current = NSRect::new(NSPoint::new(160.0, 120.0), NSSize::new(1280.0, 840.0));
+        let visible = NSRect::new(NSPoint::new(0.0, 70.0), NSSize::new(1728.0, 1010.0));
+        let target = super::platform::vertical_maximize_rect(current, visible);
+
+        assert_eq!(target.origin.x, 160.0);
+        assert_eq!(target.origin.y, 70.0);
+        assert_eq!(target.size.width, 1280.0);
+        assert_eq!(target.size.height, 1010.0);
     }
 }

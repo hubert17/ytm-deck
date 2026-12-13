@@ -1079,7 +1079,7 @@ pub fn run() {
             tray::setup_tray(app)?;
 
             if let Some(win) = app.get_webview_window("main") {
-                window_behavior::install_titlebar_vertical_maximize(&win);
+                window_behavior::setup_main_window(&win);
                 let win_app = app_handle.clone();
                 win.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {

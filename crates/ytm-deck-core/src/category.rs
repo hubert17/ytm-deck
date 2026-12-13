@@ -236,6 +236,7 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
     let mut ph_regional = false;
     let mut japanese = false;
     let mut mandarin = false;
+    let mut korean = false;
     let mut uncategorized = false;
     let mut decade: Option<Decade> = None;
     let mut tempo: Option<TempoGenre> = None;
@@ -270,6 +271,12 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
                 mandarin = true;
                 continue;
             }
+            "korean" | "korea" | "kpop" | "k-pop" | "k pop" | "hallyu" | "k-ballad"
+            | "kballad" | "k-rock" | "krock" | "k-indie" | "kindie" | "k-rnb" | "krnb"
+            | "kdrama" | "k-drama" => {
+                korean = true;
+                continue;
+            }
             "uncategorized" => {
                 uncategorized = true;
                 continue;
@@ -299,10 +306,12 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
         return None;
     }
 
-    if japanese && !mandarin && !opm && !uncategorized && !regional_keyword && !ph_regional {
+    if japanese && !mandarin && !korean && !opm && !uncategorized && !regional_keyword && !ph_regional
+    {
         return Some(TrackCategory::Japanese);
     }
-    if mandarin && !japanese && !opm && !uncategorized && !regional_keyword && !ph_regional {
+    if mandarin && !japanese && !korean && !opm && !uncategorized && !regional_keyword && !ph_regional
+    {
         return Some(TrackCategory::Mandarin);
     }
     if uncategorized
@@ -316,10 +325,26 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
     {
         return Some(TrackCategory::Uncategorized);
     }
-    if (ph_regional || (opm && regional_keyword)) && !japanese && !mandarin && !uncategorized {
+    if (ph_regional || (opm && regional_keyword))
+        && !japanese
+        && !mandarin
+        && !korean
+        && !uncategorized
+    {
         return Some(TrackCategory::OpmRegional);
     }
-    if !japanese && !mandarin && !uncategorized && !regional_keyword && !ph_regional {
+    if korean
+        && !opm
+        && !japanese
+        && !mandarin
+        && !regional_keyword
+        && !ph_regional
+        && decade.is_none()
+        && tempo.is_none()
+    {
+        return Some(TrackCategory::Uncategorized);
+    }
+    if !japanese && !mandarin && !uncategorized && !regional_keyword && !ph_regional && !(korean && opm) {
         if let (Some(d), Some(t)) = (decade, tempo) {
             return Some(TrackCategory::Decade {
                 opm,
@@ -484,6 +509,29 @@ mod tests {
         let (track11, cat11) = parse_inline_category_suffix("Aggressive Audio - Lingin : OPM, Bisrock");
         assert_eq!(track11, "Aggressive Audio - Lingin");
         assert_eq!(cat11, Some(TrackCategory::OpmRegional));
+
+        let (track12, cat12) =
+            parse_inline_category_suffix("NewJeans - Super Shy : K-pop, 2020s, upbeat");
+        assert_eq!(track12, "NewJeans - Super Shy");
+        assert_eq!(cat12.unwrap().relative_dir(), "2020s/Chrome_upbeat");
+
+        let (track13, cat13) =
+            parse_inline_category_suffix("PSY - Gangnam Style : Korean, 2010s, dance");
+        assert_eq!(track13, "PSY - Gangnam Style");
+        assert_eq!(cat13.unwrap().relative_dir(), "2010s/Steel_dance");
+
+        let (track14, cat14) = parse_inline_category_suffix("IU - Through the Night : Korean");
+        assert_eq!(track14, "IU - Through the Night");
+        assert_eq!(cat14, Some(TrackCategory::Uncategorized));
+
+        let (track15, cat15) =
+            parse_inline_category_suffix("Paul Kim - Every Day, Every Moment : K-ballad");
+        assert_eq!(track15, "Paul Kim - Every Day, Every Moment");
+        assert_eq!(cat15, Some(TrackCategory::Uncategorized));
+
+        let (track16, cat16) = parse_inline_category_suffix("Artist - Song : K-pop");
+        assert_eq!(track16, "Artist - Song");
+        assert_eq!(cat16, Some(TrackCategory::Uncategorized));
     }
 
     #[test]
@@ -507,6 +555,18 @@ mod tests {
         let (t5, c5) = parse_inline_category_suffix("Artist - Song: Regional");
         assert_eq!(t5, "Artist - Song: Regional");
         assert_eq!(c5, None);
+
+        let (t6, c6) = parse_inline_category_suffix("Artist - Title : K-pop, 2020s");
+        assert_eq!(t6, "Artist - Title : K-pop, 2020s");
+        assert_eq!(c6, None);
+
+        let (t7, c7) = parse_inline_category_suffix("Artist - Title : Japanese, K-pop");
+        assert_eq!(t7, "Artist - Title : Japanese, K-pop");
+        assert_eq!(c7, None);
+
+        let (t8, c8) = parse_inline_category_suffix("Artist - Title : OPM, Korean, 2020s, upbeat");
+        assert_eq!(t8, "Artist - Title : OPM, Korean, 2020s, upbeat");
+        assert_eq!(c8, None);
     }
 
     #[test]

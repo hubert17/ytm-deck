@@ -64,6 +64,30 @@ test('parseInlineCategorySuffix mirrors Rust parser and preserves colons in titl
     trackText: 'Artist - Song: Regional',
     category: null,
   });
+  assert.deepEqual(parseInlineCategorySuffix('NewJeans - Super Shy : K-pop, 2020s, upbeat'), {
+    trackText: 'NewJeans - Super Shy',
+    category: '2020s/Chrome_upbeat',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('PSY - Gangnam Style : Korean, 2010s, dance'), {
+    trackText: 'PSY - Gangnam Style',
+    category: '2010s/Steel_dance',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('IU - Through the Night : Korean'), {
+    trackText: 'IU - Through the Night',
+    category: 'Uncategorized',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Paul Kim - Every Day, Every Moment : K-ballad'), {
+    trackText: 'Paul Kim - Every Day, Every Moment',
+    category: 'Uncategorized',
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Artist - Title : K-pop, 2020s'), {
+    trackText: 'Artist - Title : K-pop, 2020s',
+    category: null,
+  });
+  assert.deepEqual(parseInlineCategorySuffix('Artist - Title : Japanese, K-pop'), {
+    trackText: 'Artist - Title : Japanese, K-pop',
+    category: null,
+  });
   assert.deepEqual(parseInlineCategorySuffix('Artist - Song: Part 2'), {
     trackText: 'Artist - Song: Part 2',
     category: null,

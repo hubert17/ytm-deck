@@ -174,6 +174,7 @@ export function parseCategoryTokens(rawTags: string): string | null {
   let phRegional = false;
   let japanese = false;
   let mandarin = false;
+  let korean = false;
   let uncategorized = false;
   let decade: DecadeMeta | null = null;
   let tempo: TempoMeta | null = null;
@@ -222,6 +223,29 @@ export function parseCategoryTokens(rawTags: string): string | null {
       mandarin = true;
       continue;
     }
+    if (
+      [
+        'korean',
+        'korea',
+        'kpop',
+        'k-pop',
+        'k pop',
+        'hallyu',
+        'k-ballad',
+        'kballad',
+        'k-rock',
+        'krock',
+        'k-indie',
+        'kindie',
+        'k-rnb',
+        'krnb',
+        'kdrama',
+        'k-drama',
+      ].includes(lower)
+    ) {
+      korean = true;
+      continue;
+    }
     if (lower === 'uncategorized') {
       uncategorized = true;
       continue;
@@ -252,10 +276,10 @@ export function parseCategoryTokens(rawTags: string): string | null {
     return null;
   }
 
-  if (japanese && !mandarin && !opm && !uncategorized && !regionalKeyword && !phRegional) {
+  if (japanese && !mandarin && !korean && !opm && !uncategorized && !regionalKeyword && !phRegional) {
     return 'Japanese';
   }
-  if (mandarin && !japanese && !opm && !uncategorized && !regionalKeyword && !phRegional) {
+  if (mandarin && !japanese && !korean && !opm && !uncategorized && !regionalKeyword && !phRegional) {
     return 'Mandarin';
   }
   if (
@@ -270,10 +294,31 @@ export function parseCategoryTokens(rawTags: string): string | null {
   ) {
     return 'Uncategorized';
   }
-  if ((phRegional || (opm && regionalKeyword)) && !japanese && !mandarin && !uncategorized) {
+  if ((phRegional || (opm && regionalKeyword)) && !japanese && !mandarin && !korean && !uncategorized) {
     return 'OPM/Regional';
   }
-  if (!japanese && !mandarin && !uncategorized && !regionalKeyword && !phRegional && decade && tempo) {
+  if (
+    korean &&
+    !opm &&
+    !japanese &&
+    !mandarin &&
+    !regionalKeyword &&
+    !phRegional &&
+    !decade &&
+    !tempo
+  ) {
+    return 'Uncategorized';
+  }
+  if (
+    !japanese &&
+    !mandarin &&
+    !uncategorized &&
+    !regionalKeyword &&
+    !phRegional &&
+    !(korean && opm) &&
+    decade &&
+    tempo
+  ) {
     const base = `${decade.folder}/${decade.metal}_${tempo.suffix}`;
     return opm ? `OPM/${base}` : base;
   }
