@@ -41,7 +41,7 @@ async function downloadPlaylistOpus(pl: YouTubePlaylistSummary) {
 </script>
 
 <template>
-  <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4">
+  <section class="sm:rounded-2xl sm:border sm:border-[var(--border)] sm:bg-[var(--card)] sm:p-5 sm:shadow-xs space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h2 class="text-base font-semibold">My YouTube Music Playlists</h2>
@@ -94,7 +94,7 @@ async function downloadPlaylistOpus(pl: YouTubePlaylistSummary) {
       <div
         v-for="pl in playlistStore.playlists"
         :key="pl.id"
-        class="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5"
+        class="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)] sm:bg-[var(--background)] p-3.5"
       >
         <div class="flex items-start gap-3">
           <img

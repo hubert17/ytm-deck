@@ -269,7 +269,7 @@ async function handleCopyAiPrompt() {
 
 <template>
   <div class="space-y-6">
-    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4 sm:space-y-5">
+    <section class="sm:rounded-2xl sm:border sm:border-[var(--border)] sm:bg-[var(--card)] sm:p-5 sm:shadow-xs space-y-4 sm:space-y-5">
       <!-- Target Mode Switch (Desktop & Standalone Web) -->
       <div
         v-if="!isPoordooytifyPlugin"
@@ -381,7 +381,7 @@ async function handleCopyAiPrompt() {
             type="text"
             placeholder="Late Night Studio Mix"
             :class="[
-              'w-full rounded-xl border bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 transition-colors',
+              'w-full rounded-xl border bg-[var(--card)] sm:bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 transition-colors',
               isPlaylistNameLong
                 ? 'border-orange-500 text-orange-600 dark:text-orange-400 focus:ring-orange-500/50'
                 : 'border-[var(--input)] focus:ring-[var(--ring)]',
@@ -408,7 +408,7 @@ async function handleCopyAiPrompt() {
           <label class="text-xs font-medium text-[var(--muted-foreground)]">Visibility</label>
           <select
             v-model="gen.privacy"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           >
             <option value="public">Public (Default)</option>
             <option value="unlisted">Unlisted</option>
@@ -421,14 +421,14 @@ async function handleCopyAiPrompt() {
             v-model="gen.playlistDescription"
             type="text"
             placeholder="Official studio masters curated with YTM-Deck"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           />
         </div>
         <div v-if="!isPoordooytifyPlugin" class="space-y-1.5">
           <label class="text-xs font-medium text-[var(--muted-foreground)]">Default Category (Optional)</label>
           <select
             :value="gen.defaultCategory ?? ''"
-            class="w-full rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            class="w-full rounded-xl border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @change="gen.defaultCategory = ($event.target as HTMLSelectElement).value || null"
           >
             <option value="">Auto (line tags / JP & Mandarin / Uncategorized)</option>
@@ -448,7 +448,7 @@ async function handleCopyAiPrompt() {
         <div class="flex gap-2">
           <select
             :value="gen.appendPlaylistId ?? ''"
-            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @change="handlePlaylistSelect"
           >
             <option value="" disabled>Select one of your YouTube playlists...</option>
@@ -487,7 +487,7 @@ async function handleCopyAiPrompt() {
             v-model="libraryBaseDirInput"
             type="text"
             :placeholder="authStore.settingsView?.defaultDownloadBaseDir || 'Music/ytm-deck'"
-            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--background)] px-3.5 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            class="min-w-0 flex-1 rounded-xl border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-3.5 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @blur="persistLibraryBaseDir(libraryBaseDirInput)"
             @keydown.enter.prevent="persistLibraryBaseDir(libraryBaseDirInput)"
           />
@@ -646,7 +646,7 @@ async function handleCopyAiPrompt() {
           v-model="gen.rawLines"
           rows="9"
           wrap="off"
-          class="w-full whitespace-pre overflow-auto rounded-xl border border-[var(--input)] bg-[var(--background)] p-3.5 font-mono text-sm sm:text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+          class="w-full whitespace-pre overflow-auto rounded-xl border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] p-3 sm:p-3.5 font-mono text-sm sm:text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
           placeholder="James Ingram - Just Once : 1980s, slow&#10;Ric Segreto - Don't Know What To Do : OPM, 1980s, slow&#10;YOASOBI - Idol : Japanese&#10;Fleetwood Mac - Dreams"
           @keydown.ctrl.enter.prevent="handleEditorShortcut"
           @keydown.meta.enter.prevent="handleEditorShortcut"

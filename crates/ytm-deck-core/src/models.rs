@@ -418,7 +418,7 @@ pub struct GoogleAuthStatus {
 }
 
 fn default_download_concurrency() -> u8 {
-    4
+    2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -697,6 +697,8 @@ pub struct DownloadBatchSnapshot {
     pub failed_count: usize,
     pub tracks: Vec<DownloadTrackState>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub rate_limited: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -795,7 +797,7 @@ mod tests {
         assert!(!settings.verify_auto_generated_by_default);
         assert_eq!(settings.daily_quota_limit, 5000);
         assert_eq!(settings.download_base_dir, None);
-        assert_eq!(settings.download_concurrency, 4);
+        assert_eq!(settings.download_concurrency, 2);
         assert_eq!(settings.download_cookies_path, None);
         assert_eq!(settings.navidrome_url, None);
         assert_eq!(settings.navidrome_username, None);

@@ -84,7 +84,7 @@ async function handleResume(entry: RunHistoryEntry) {
 <template>
   <div class="space-y-6">
     <!-- Saved Drafts -->
-    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4">
+    <section class="sm:rounded-2xl sm:border sm:border-[var(--border)] sm:bg-[var(--card)] sm:p-5 sm:shadow-xs space-y-4">
       <div>
         <h2 class="text-base font-semibold">Saved Drafts</h2>
         <p class="text-xs text-[var(--muted-foreground)]">
@@ -142,7 +142,7 @@ async function handleResume(entry: RunHistoryEntry) {
     <!-- Run History -->
     <section
       v-if="!isPoordooytifyPlugin"
-      class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4"
+      class="border-t border-[var(--border)] pt-5 sm:rounded-2xl sm:border sm:border-[var(--border)] sm:bg-[var(--card)] sm:p-5 sm:shadow-xs space-y-4"
     >
       <div>
         <h2 class="text-base font-semibold">Generation Run History</h2>

@@ -330,6 +330,7 @@ export interface DownloadBatchSnapshot {
   failedCount: number;
   tracks: DownloadTrackState[];
   error: string | null;
+  rateLimited?: boolean;
 }
 
 export interface ToolBinaryStatus {
@@ -394,6 +395,8 @@ export interface YtmDeckTransport {
   getQuota(): Promise<QuotaSnapshot>;
   getSettings(): Promise<PublicSettingsView>;
   saveSettings(input: UpdateSettingsInput): Promise<PublicSettingsView>;
+  uploadCookiesText(content: string): Promise<PublicSettingsView>;
+  clearCookies(): Promise<PublicSettingsView>;
   clearMatchCache(): Promise<void>;
   getDownloadToolsStatus(): Promise<DownloadToolsStatus>;
   installDownloadTools(tool?: string | null): Promise<DownloadToolsStatus>;
@@ -584,6 +587,8 @@ const desktopTransport: YtmDeckTransport = {
       navidromePassword: input.navidromePassword ?? null,
       clearNavidromePassword: input.clearNavidromePassword ?? null,
     }),
+  uploadCookiesText: (content) => invoke<PublicSettingsView>('upload_cookies_text_cmd', { content }),
+  clearCookies: () => invoke<PublicSettingsView>('clear_cookies_cmd'),
   clearMatchCache: () => invoke<void>('clear_match_cache_cmd'),
   getDownloadToolsStatus: () => invoke<DownloadToolsStatus>('get_download_tools_status_cmd'),
   installDownloadTools: (tool) =>

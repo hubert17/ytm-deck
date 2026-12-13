@@ -1,4 +1,4 @@
-import { defineStore } from 'pinia';
+import { acceptHMRUpdate, defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
@@ -222,3 +222,7 @@ export const useDownloadStore = defineStore('downloads', () => {
     clearFinished,
   };
 });
+
+if (import.meta.hot) {
+  import.meta.hot.accept(acceptHMRUpdate(useDownloadStore, import.meta.hot));
+}

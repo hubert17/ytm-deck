@@ -1,4 +1,4 @@
-import { defineStore } from 'pinia';
+import { acceptHMRUpdate, defineStore } from 'pinia';
 import { ref } from 'vue';
 import {
   getTransport,
@@ -93,3 +93,7 @@ export const usePlaylistStore = defineStore('playlists', () => {
     initLocalData,
   };
 });
+
+if (import.meta.hot) {
+  import.meta.hot.accept(acceptHMRUpdate(usePlaylistStore, import.meta.hot));
+}

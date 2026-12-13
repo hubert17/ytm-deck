@@ -216,7 +216,7 @@ async function openDownloadedFolder(path: string) {
 <template>
   <section
     v-if="gen.resolving || gen.resolvedRows.length > 0"
-    class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4"
+    class="border-t border-[var(--border)] pt-5 sm:rounded-2xl sm:border sm:border-[var(--border)] sm:bg-[var(--card)] sm:p-5 sm:shadow-xs space-y-4"
   >
     <!-- Header & Progress -->
     <div class="flex flex-wrap items-center justify-between gap-3">
@@ -278,7 +278,7 @@ async function openDownloadedFolder(path: string) {
         <button
           v-if="gen.rowCounts.matched > 0"
           type="button"
-          class="whitespace-nowrap shrink-0 rounded-full border border-[var(--border)] bg-[var(--background)] px-3 py-1 text-xs font-medium text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] cursor-pointer"
+          class="whitespace-nowrap shrink-0 rounded-full border border-[var(--border)] bg-[var(--card)] sm:bg-[var(--background)] px-3 py-1 text-xs font-medium text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] cursor-pointer"
           @click="gen.setAllMatchedIncluded(!allMatchedSelected)"
         >
           {{ allMatchedSelected ? 'Deselect All' : 'Select All' }}
@@ -399,7 +399,7 @@ async function openDownloadedFolder(path: string) {
             v-if="row.status === 'matched' && !isPoordooytifyPlugin"
             :value="gen.getEffectiveRowCategory(row)"
             aria-label="Track category"
-            class="w-full sm:w-auto sm:max-w-48 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            class="w-full sm:w-auto sm:max-w-48 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @change="gen.setRowCategory(row.lineNumber, ($event.target as HTMLSelectElement).value)"
           >
             <optgroup v-for="grp in CATEGORY_OPTION_GROUPS" :key="grp.group" :label="grp.group">
@@ -413,7 +413,7 @@ async function openDownloadedFolder(path: string) {
             v-if="row.selected && row.alternatives.length > 0 && row.status !== 'skipped'"
             :value="row.selected.videoId"
             aria-label="Select alternative match"
-            class="w-full sm:w-auto sm:max-w-56 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-sm sm:text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            class="w-full sm:w-auto sm:max-w-56 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-2 py-1 text-sm sm:text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @change="gen.swapCandidate(row.lineNumber, ($event.target as HTMLSelectElement).value)"
           >
             <option :value="row.selected.videoId">
@@ -457,7 +457,7 @@ async function openDownloadedFolder(path: string) {
               <select
                 :value="getSelectedFallbackId(row)"
                 aria-label="Select Music Video or Lyrics alternative"
-                class="w-full sm:w-auto sm:max-w-64 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                class="w-full sm:w-auto sm:max-w-64 min-w-0 rounded-lg border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
                 @change="setSelectedFallbackId(row.lineNumber, ($event.target as HTMLSelectElement).value)"
               >
                 <option

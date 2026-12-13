@@ -638,6 +638,7 @@ fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
         .route("/api/history/{id}", delete(api_delete_history))
         .route("/api/quota", get(api_quota))
         .route("/api/settings", get(api_get_settings).put(api_save_settings))
+        .route("/api/cookies", post(api_upload_cookies).delete(api_clear_cookies))
         .route("/api/cache/matches", delete(api_clear_match_cache))
         .route("/api/downloads", get(api_list_downloads))
         .route(
@@ -1305,6 +1306,45 @@ async fn api_save_settings(
         None,
         false,
         false,
+    );
+    Json(view).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadCookiesBody {
+    content: String,
+}
+
+async fn api_upload_cookies(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    Json(body): Json<UploadCookiesBody>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match crate::validate_and_save_cookies_text(
+        &app_state.storage,
+        &app_state.downloader.default_music_dir(),
+        &body.content,
+        true,
+    ) {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn api_clear_cookies(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    let view = crate::clear_saved_cookies(
+        &app_state.storage,
+        &app_state.downloader.default_music_dir(),
+        true,
     );
     Json(view).into_response()
 }

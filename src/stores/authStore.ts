@@ -1,4 +1,4 @@
-import { defineStore } from 'pinia';
+import { acceptHMRUpdate, defineStore } from 'pinia';
 import { ref } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
@@ -139,6 +139,38 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  async function uploadCookiesText(content: string): Promise<PublicSettingsView> {
+    loading.value = true;
+    error.value = null;
+    try {
+      const view = await getTransport().uploadCookiesText(content);
+      settingsView.value = view;
+      return view;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      error.value = msg;
+      throw e;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  async function clearCookies(): Promise<PublicSettingsView> {
+    loading.value = true;
+    error.value = null;
+    try {
+      const view = await getTransport().clearCookies();
+      settingsView.value = view;
+      return view;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      error.value = msg;
+      throw e;
+    } finally {
+      loading.value = false;
+    }
+  }
+
   async function init() {
     await Promise.all([refreshStatus(), loadSettings()]);
     if (isTauriRuntime() && !listenerBound) {
@@ -172,5 +204,11 @@ export const useAuthStore = defineStore('auth', () => {
     cancelConnectPoll,
     disconnectGoogle,
     clearMatchCache,
+    uploadCookiesText,
+    clearCookies,
   };
 });
+
+if (import.meta.hot) {
+  import.meta.hot.accept(acceptHMRUpdate(useAuthStore, import.meta.hot));
+}

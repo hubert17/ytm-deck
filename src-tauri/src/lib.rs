@@ -825,6 +825,149 @@ async fn pick_cookies_file_cmd(app: AppHandle) -> Result<Option<String>, String>
         .map_err(|_| "File dialog was closed unexpectedly.".to_string())
 }
 
+const MAX_COOKIES_FILE_BYTES: usize = 2 * 1024 * 1024;
+const COOKIES_FILENAME: &str = "youtube-cookies.txt";
+
+pub(crate) fn validate_and_save_cookies_text(
+    storage: &AppStorage,
+    default_music_dir: &Path,
+    raw_text: &str,
+    mask_host_paths: bool,
+) -> Result<PublicSettingsView, String> {
+    if raw_text.len() > MAX_COOKIES_FILE_BYTES {
+        return Err("Cookies file is too large (max 2 MB).".to_string());
+    }
+
+    let cleaned = raw_text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+
+    let mut has_youtube_cookie = false;
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let is_http_only = line.starts_with("#HttpOnly_");
+        if line.starts_with('#') && !is_http_only {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 7 {
+            continue;
+        }
+        let domain = fields[0]
+            .trim()
+            .strip_prefix("#HttpOnly_")
+            .unwrap_or(fields[0].trim())
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if domain == "youtube.com"
+            || domain.ends_with(".youtube.com")
+            || domain == "google.com"
+            || domain.ends_with(".google.com")
+        {
+            has_youtube_cookie = true;
+            break;
+        }
+    }
+
+    if !has_youtube_cookie {
+        return Err(
+            "This doesn't look like a valid YouTube cookies.txt file. Make sure you exported cookies while signed in to music.youtube.com using Get cookies.txt LOCALLY."
+                .to_string(),
+        );
+    }
+
+    let final_text = if cleaned.lstrip_matches_netscape_header() {
+        cleaned
+    } else {
+        format!("# Netscape HTTP Cookie File\n{cleaned}")
+    };
+
+    let dir = storage.dir();
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed creating app config directory: {e}"))?;
+    let target_path = dir.join(COOKIES_FILENAME);
+    let tmp_path = dir.join(format!("{COOKIES_FILENAME}.{}.tmp", Uuid::new_v4()));
+    std::fs::write(&tmp_path, final_text.as_bytes())
+        .map_err(|e| format!("Failed writing cookies file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed setting cookies file permissions: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed saving cookies file: {e}"));
+    }
+
+    let mut settings = storage.load_settings();
+    settings.download_cookies_path = Some(target_path.to_string_lossy().to_string());
+    storage
+        .save_settings(&settings)
+        .map_err(|e| format!("Failed saving settings: {e}"))?;
+
+    Ok(build_public_settings_view(
+        storage,
+        default_music_dir,
+        mask_host_paths,
+    ))
+}
+
+trait NetscapeHeaderCheck {
+    fn lstrip_matches_netscape_header(&self) -> bool;
+}
+
+impl NetscapeHeaderCheck for str {
+    fn lstrip_matches_netscape_header(&self) -> bool {
+        let trimmed = self.trim_start();
+        trimmed.starts_with("# Netscape HTTP Cookie File")
+            || trimmed.starts_with("# HTTP Cookie File")
+    }
+}
+
+pub(crate) fn clear_saved_cookies(
+    storage: &AppStorage,
+    default_music_dir: &Path,
+    mask_host_paths: bool,
+) -> PublicSettingsView {
+    let target_path = storage.dir().join(COOKIES_FILENAME);
+    if target_path.is_file() {
+        let _ = std::fs::remove_file(&target_path);
+    }
+    let mut settings = storage.load_settings();
+    settings.download_cookies_path = None;
+    let _ = storage.save_settings(&settings);
+    build_public_settings_view(storage, default_music_dir, mask_host_paths)
+}
+
+#[tauri::command]
+fn upload_cookies_text_cmd(
+    app: AppHandle,
+    content: String,
+) -> Result<PublicSettingsView, String> {
+    let state = app.state::<AppState>();
+    validate_and_save_cookies_text(
+        &state.storage,
+        &state.downloader.default_music_dir(),
+        &content,
+        false,
+    )
+}
+
+#[tauri::command]
+fn clear_cookies_cmd(app: AppHandle) -> PublicSettingsView {
+    let state = app.state::<AppState>();
+    clear_saved_cookies(
+        &state.storage,
+        &state.downloader.default_music_dir(),
+        false,
+    )
+}
+
 #[tauri::command]
 fn reveal_download_folder_cmd(app: AppHandle, path: String) -> Result<(), String> {
     let p = Path::new(path.trim());
@@ -1135,6 +1278,8 @@ pub fn run() {
             check_download_tools_updates_cmd,
             pick_download_folder_cmd,
             pick_cookies_file_cmd,
+            upload_cookies_text_cmd,
+            clear_cookies_cmd,
             reveal_download_folder_cmd,
             list_downloads_cmd,
             check_existing_library_playlist_cmd,
@@ -1166,11 +1311,41 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::should_hide_to_tray_on_close;
+    use super::{clear_saved_cookies, should_hide_to_tray_on_close, validate_and_save_cookies_text};
+    use std::path::PathBuf;
+    use uuid::Uuid;
+    use ytm_deck_core::storage::AppStorage;
 
     #[test]
     fn close_hides_to_tray_only_when_web_host_is_running() {
         assert!(should_hide_to_tray_on_close(true));
         assert!(!should_hide_to_tray_on_close(false));
+    }
+
+    #[test]
+    fn validate_save_and_clear_cookies_text_works() {
+        let dir = std::env::temp_dir().join(format!("ytm-deck-cookies-test-{}", Uuid::new_v4()));
+        let storage = AppStorage::new(dir.clone());
+        let music_dir = PathBuf::from("/tmp/music");
+
+        let err = validate_and_save_cookies_text(&storage, &music_dir, "not a cookie file", true)
+            .unwrap_err();
+        assert!(err.contains("valid YouTube cookies.txt"));
+
+        let sample = "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1893456000\tHSID\tabcdef123\n";
+        let view = validate_and_save_cookies_text(&storage, &music_dir, sample, true).unwrap();
+        assert!(view.has_cookies_file);
+        assert_eq!(view.settings.download_cookies_path, None);
+        let saved_file = dir.join("youtube-cookies.txt");
+        assert!(saved_file.is_file());
+        let saved_contents = std::fs::read_to_string(&saved_file).unwrap();
+        assert!(saved_contents.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(saved_contents.contains("#HttpOnly_.youtube.com"));
+
+        let cleared = clear_saved_cookies(&storage, &music_dir, true);
+        assert!(!cleared.has_cookies_file);
+        assert!(!saved_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

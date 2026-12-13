@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Cookie,
   Download,
   FileAudio,
   FolderOpen,
@@ -20,6 +21,7 @@ import {
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import Progress from '@/components/ui/Progress.vue';
+import CookieGuideModal from '@/components/CookieGuideModal.vue';
 import { useAuthStore } from '@/stores/authStore.ts';
 import { useDownloadStore } from '@/stores/downloadStore.ts';
 import {
@@ -41,8 +43,24 @@ const authStore = useAuthStore();
 const downloadStore = useDownloadStore();
 const expandedBatches = ref<Record<string, boolean>>({});
 const batchFilter = ref<Record<string, 'all' | 'active' | 'failed' | 'done'>>({});
+const cookieModalOpen = ref(false);
+const cookieModalBatchId = ref<string | null>(null);
 
-const currentConcurrency = computed(() => authStore.settingsView?.settings.downloadConcurrency ?? 4);
+const currentConcurrency = computed(() => authStore.settingsView?.settings.downloadConcurrency ?? 2);
+
+const RATE_LIMIT_RE =
+  /rate-limited by youtube|this content isn't available, try again later|too many requests|http error 429|sign in to confirm you['\u2019]re not a bot|youtube rate limit reached/i;
+
+function isRateLimitedBatch(batch: DownloadBatchSnapshot): boolean {
+  if (batch.rateLimited) return true;
+  if (batch.error && RATE_LIMIT_RE.test(batch.error)) return true;
+  return batch.tracks.some((tr) => tr.error && RATE_LIMIT_RE.test(tr.error));
+}
+
+function openChangeCookieModal(batchId: string) {
+  cookieModalBatchId.value = batchId;
+  cookieModalOpen.value = true;
+}
 
 async function handleConcurrencyChange(e: Event) {
   const nextVal = Math.min(8, Math.max(1, Number((e.target as HTMLSelectElement).value) || 4));
@@ -247,7 +265,7 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
 
 <template>
   <div class="space-y-5">
-    <section class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-3.5 sm:p-5 shadow-xs space-y-4">
+    <section class="sm:rounded-2xl sm:border sm:border-[var(--border)] sm:bg-[var(--card)] sm:p-5 sm:shadow-xs space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-base font-semibold">
@@ -272,13 +290,13 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
             <select
               :value="currentConcurrency"
               aria-label="Concurrent downloads"
-              class="rounded-lg border border-[var(--input)] bg-[var(--background)] px-2 py-1 text-xs font-medium text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+              class="rounded-lg border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-2 py-1 text-xs font-medium text-[var(--foreground)] focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
               @change="handleConcurrencyChange"
             >
               <option :value="1">1</option>
-              <option :value="2">2</option>
+              <option :value="2">2 (Default)</option>
               <option :value="3">3</option>
-              <option :value="4">4 (Default)</option>
+              <option :value="4">4</option>
               <option :value="6">6</option>
               <option :value="8">8 (Fast)</option>
             </select>
@@ -378,7 +396,7 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
         <div
           v-for="batch in downloadStore.batches"
           :key="batch.id"
-          class="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 sm:p-4 space-y-3"
+          class="rounded-xl border border-[var(--border)] bg-[var(--card)] sm:bg-[var(--background)] p-3.5 sm:p-4 space-y-3"
         >
           <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div class="min-w-0 space-y-1.5">
@@ -480,6 +498,32 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
           />
 
           <div
+            v-if="isRateLimitedBatch(batch) && batch.failedCount > 0"
+            class="flex flex-col gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+              <div class="space-y-0.5 min-w-0">
+                <div class="font-semibold text-amber-800 dark:text-amber-200">
+                  YouTube temporarily paused downloads
+                </div>
+                <p class="text-[var(--muted-foreground)] leading-relaxed">
+                  Switch to a fresh YouTube cookie to continue right away, or wait ~30–60 minutes and tap Retry Failed.
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              class="w-full sm:w-auto shrink-0 border-amber-500/40 bg-[var(--card)] text-amber-800 hover:bg-amber-500/15 dark:text-amber-200"
+              @click="openChangeCookieModal(batch.id)"
+            >
+              <Cookie class="h-3.5 w-3.5" />
+              Change Cookie
+            </Button>
+          </div>
+
+          <div
             v-if="
               isPoordooytifyPlugin &&
               (batch.status === 'completed' || batch.status === 'completedWithErrors')
@@ -532,7 +576,7 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
               </button>
             </div>
 
-            <div class="divide-y divide-[var(--border)] rounded-lg border border-[var(--border)] bg-[var(--card)] max-h-96 overflow-y-auto">
+            <div class="divide-y divide-[var(--border)] rounded-lg border border-[var(--border)] bg-[var(--background)] sm:bg-[var(--card)] max-h-96 overflow-y-auto">
               <div
                 v-for="tr in visibleTracks(batch)"
                 :key="tr.videoId"
@@ -586,5 +630,10 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
         </div>
       </div>
     </section>
+
+    <CookieGuideModal
+      v-model:open="cookieModalOpen"
+      :batch-id="cookieModalBatchId"
+    />
   </div>
 </template>

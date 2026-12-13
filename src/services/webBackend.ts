@@ -275,6 +275,15 @@ export const webTransport: YtmDeckTransport = {
       method: 'PUT',
       body: JSON.stringify(input),
     }),
+  uploadCookiesText: (content: string) =>
+    apiJson<PublicSettingsView>('/api/cookies', {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    }),
+  clearCookies: () =>
+    apiJson<PublicSettingsView>('/api/cookies', {
+      method: 'DELETE',
+    }),
   clearMatchCache: async () => {
     await apiJson('/api/cache/matches', { method: 'DELETE' });
   },

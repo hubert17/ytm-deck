@@ -1,4 +1,4 @@
-import { defineStore } from 'pinia';
+import { acceptHMRUpdate, defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import {
   getTransport,
@@ -678,3 +678,7 @@ export const useGeneratorStore = defineStore('generator', () => {
     publishAndDownloadNow,
   };
 });
+
+if (import.meta.hot) {
+  import.meta.hot.accept(acceptHMRUpdate(useGeneratorStore, import.meta.hot));
+}

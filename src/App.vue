@@ -204,7 +204,7 @@ onUnmounted(() => {
 
     <main
       :class="[
-        'mx-auto w-full max-w-6xl flex-1 px-3 py-4 sm:px-4 sm:py-6',
+        'mx-auto w-full max-w-6xl flex-1 py-3.5 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] sm:px-4 sm:py-6',
         isPoordooytifyPlugin ? 'pb-6' : 'pb-24 md:pb-6',
       ]"
     >

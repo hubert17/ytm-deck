@@ -4,9 +4,11 @@ use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::AudioFile;
 use lofty::ogg::OpusFile;
 use lofty::tag::Accessor;
+use rand::Rng;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -291,6 +293,7 @@ impl DownloadManager {
             failed_count: 0,
             tracks: track_states,
             error: None,
+            rate_limited: false,
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -407,6 +410,7 @@ impl DownloadManager {
         reset_batch.status = DownloadBatchStatus::PreparingTools;
         reset_batch.finished_at = None;
         reset_batch.error = None;
+        reset_batch.rate_limited = false;
         for &idx in &retry_indices {
             let tr = &mut reset_batch.tracks[idx];
             tr.status = DownloadTrackStatus::Queued;
@@ -657,6 +661,9 @@ async fn run_batch_task(
         .filter(|p| p.is_file());
 
     let sem = Arc::new(Semaphore::new(concurrency));
+    let rate_limited_flag = Arc::new(AtomicBool::new(false));
+    let first_launch = Arc::new(AtomicBool::new(true));
+    let next_launch_at = Arc::new(tokio::sync::Mutex::new(Instant::now()));
     let mut handles = Vec::new();
 
     for (idx, plan) in planned.iter().enumerate() {
@@ -668,6 +675,9 @@ async fn run_batch_task(
         }
 
         let sem_ref = sem.clone();
+        let rate_limited_ref = rate_limited_flag.clone();
+        let first_launch_ref = first_launch.clone();
+        let next_launch_ref = next_launch_at.clone();
         let tools_clone = tool_paths.clone();
         let cookies_clone = cookies_path.clone();
         let library_root = ctx.library_root.clone();
@@ -698,6 +708,26 @@ async fn run_batch_task(
                     idx,
                     |tr| {
                         tr.status = DownloadTrackStatus::Canceled;
+                    },
+                );
+                return;
+            }
+
+            if rate_limited_ref.load(Ordering::SeqCst) {
+                update_track_in_batch(
+                    &batches_ref,
+                    &tx,
+                    &on_update,
+                    &batch_id,
+                    idx,
+                    |tr| {
+                        tr.status = DownloadTrackStatus::Failed;
+                        tr.speed = None;
+                        tr.eta = None;
+                        tr.error = Some(
+                            "Paused: YouTube rate limit reached. Change cookie or wait, then click Retry Failed."
+                                .to_string(),
+                        );
                     },
                 );
                 return;
@@ -764,6 +794,67 @@ async fn run_batch_task(
                     },
                 );
                 return;
+            }
+
+            if !first_launch_ref.swap(false, Ordering::SeqCst) {
+                let wait_dur = {
+                    let mut guard = next_launch_ref.lock().await;
+                    let now = Instant::now();
+                    let wait = guard.saturating_duration_since(now);
+                    let jitter_ms = rand::thread_rng().gen_range(2000..=4000);
+                    *guard = now.max(*guard) + Duration::from_millis(jitter_ms);
+                    wait
+                };
+                if !wait_dur.is_zero() {
+                    tokio::select! {
+                        _ = rx_cancel.changed() => {
+                            update_track_in_batch(
+                                &batches_ref,
+                                &tx,
+                                &on_update,
+                                &batch_id,
+                                idx,
+                                |tr| {
+                                    tr.status = DownloadTrackStatus::Canceled;
+                                },
+                            );
+                            return;
+                        }
+                        _ = tokio::time::sleep(wait_dur) => {}
+                    }
+                }
+                if *rx_cancel.borrow() {
+                    update_track_in_batch(
+                        &batches_ref,
+                        &tx,
+                        &on_update,
+                        &batch_id,
+                        idx,
+                        |tr| {
+                            tr.status = DownloadTrackStatus::Canceled;
+                        },
+                    );
+                    return;
+                }
+                if rate_limited_ref.load(Ordering::SeqCst) {
+                    update_track_in_batch(
+                        &batches_ref,
+                        &tx,
+                        &on_update,
+                        &batch_id,
+                        idx,
+                        |tr| {
+                            tr.status = DownloadTrackStatus::Failed;
+                            tr.speed = None;
+                            tr.eta = None;
+                            tr.error = Some(
+                                "Paused: YouTube rate limit reached. Change cookie or wait, then click Retry Failed."
+                                    .to_string(),
+                            );
+                        },
+                    );
+                    return;
+                }
             }
 
             update_track_in_batch(
@@ -893,19 +984,30 @@ async fn run_batch_task(
                 }
                 TrackOutcome::Failed(err_msg) => {
                     cleanup_partial_files(&target_dir, &stem);
-                    update_track_in_batch(
-                        &batches_ref,
-                        &tx,
-                        &on_update,
-                        &batch_id,
-                        idx,
-                        |tr| {
+                    let hit_rate_limit = is_youtube_rate_limit_error(&err_msg);
+                    if hit_rate_limit {
+                        rate_limited_ref.store(true, Ordering::SeqCst);
+                    }
+                    let mut list = lock_unpoisoned(&batches_ref);
+                    if let Some(batch) = list.iter_mut().find(|b| b.id == batch_id) {
+                        if let Some(tr) = batch.tracks.get_mut(idx) {
                             tr.status = DownloadTrackStatus::Failed;
                             tr.speed = None;
                             tr.eta = None;
                             tr.error = Some(err_msg);
-                        },
-                    );
+                        }
+                        if hit_rate_limit {
+                            batch.rate_limited = true;
+                            batch.error = Some(
+                                "YouTube rate limit reached. Switch to a fresh YouTube cookie or wait ~30–60 min, then retry failed tracks."
+                                    .to_string(),
+                            );
+                        }
+                        recompute_batch_counts(batch);
+                        let cloned = batch.clone();
+                        drop(list);
+                        emit_snapshot(&tx, &on_update, &cloned);
+                    }
                 }
             }
         }));
@@ -1484,7 +1586,9 @@ pub(crate) fn build_ytdlp_args(
         " - Topic$".to_string(),
         "".to_string(),
         "-N".to_string(),
-        "4".to_string(),
+        "2".to_string(),
+        "--sleep-requests".to_string(),
+        "0.75".to_string(),
         "--retries".to_string(),
         "10".to_string(),
         "--fragment-retries".to_string(),
@@ -1506,6 +1610,16 @@ pub(crate) fn build_ytdlp_args(
     args.push(output_template);
     args.push(format!("https://music.youtube.com/watch?v={video_id}"));
     args
+}
+
+pub(crate) fn is_youtube_rate_limit_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("rate-limited by youtube")
+        || lower.contains("this content isn't available, try again later")
+        || lower.contains("too many requests")
+        || lower.contains("http error 429")
+        || lower.contains("sign in to confirm you're not a bot")
+        || lower.contains("sign in to confirm you\u{2019}re not a bot")
 }
 
 pub(crate) fn parse_progress_line(line: &str) -> Option<(f32, Option<String>, Option<String>, bool)> {
@@ -1588,7 +1702,8 @@ mod tests {
                 "ThumbnailsConvertor+ffmpeg_o:-c:v mjpeg -vf \"crop='min(iw,ih)':'min(iw,ih)'\"",
             ]
         }));
-        assert!(args.windows(2).any(|w| w == ["-N", "4"]));
+        assert!(args.windows(2).any(|w| w == ["-N", "2"]));
+        assert!(args.windows(2).any(|w| w == ["--sleep-requests", "0.75"]));
         assert!(args.contains(&"--embed-thumbnail".to_string()));
         assert!(args.contains(&"--embed-metadata".to_string()));
         assert!(args.windows(2).any(|w| w == ["--js-runtimes", "deno:/bin/deno"]));
@@ -1633,6 +1748,7 @@ mod tests {
             failed_count: 0,
             tracks: vec![],
             error: None,
+            rate_limited: false,
         };
 
         let finished = vec![
@@ -1826,6 +1942,16 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn youtube_rate_limit_error_detector_matches_ytdlp_rate_limit_messages() {
+        assert!(is_youtube_rate_limit_error(
+            "ERROR: [youtube] 4Nzl61nNZ_g: This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour."
+        ));
+        assert!(is_youtube_rate_limit_error("HTTP Error 429: Too Many Requests"));
+        assert!(is_youtube_rate_limit_error("Sign in to confirm you're not a bot"));
+        assert!(!is_youtube_rate_limit_error("ERROR: Video unavailable. This video has been removed by the uploader"));
     }
 }
 
