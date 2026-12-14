@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AI_PROMPT_DROPDOWN_PRESETS,
   buildAiPlaylistPrompt,
   extractExistingTracks,
   isChristmasSeason,
@@ -188,5 +189,78 @@ test('Christmas prompt rule stays compact Jan–Aug and expands Sep–Dec for bo
     assert.match(inSeason, /Mariah Carey - All I Want for Christmas Is You : Christmas/);
     assert.match(inSeason, /Jose Mari Chan - Christmas in Our Hearts : OPM, Christmas/);
     assert.match(inSeason, /Star ng Pasko/);
+  }
+});
+
+test('AI prompt dropdown exposes exactly 3 presets with expected behavior', () => {
+  assert.equal(AI_PROMPT_DROPDOWN_PRESETS.length, 3);
+  assert.deepEqual(
+    AI_PROMPT_DROPDOWN_PRESETS.map((p) => p.id),
+    ['greatest-hits', 'reformat-messy', 'mood-occasion']
+  );
+
+  // Greatest Hits: with playlistName -> do NOT ask which artist; jump straight to grill-me
+  for (const brand of ['ytm-deck', 'poordooytify'] as const) {
+    const withName = buildAiPlaylistPrompt(
+      blankContext({
+        brand,
+        preset: 'greatest-hits',
+        playlistName: 'Air Supply Greatest Hits',
+      })
+    );
+    assert.match(withName, /Greatest Hits/);
+    assert.match(withName, /biggest hit singles, chart-toppers, and heavy-rotation FM radio staples/);
+    assert.match(withName, /do \*\*NOT\*\* ask me which artist to use/);
+    assert.match(withName, /grill me with 2–4 quick-pick refinement questions/);
+    assert.match(withName, /Artist - Title : <category>/);
+
+    const withoutName = buildAiPlaylistPrompt(
+      blankContext({
+        brand,
+        preset: 'greatest-hits',
+      })
+    );
+    assert.match(withoutName, /ask me which \*\*artist or band\*\* I want a Greatest Hits playlist for/);
+
+    // Reformat Messy List: skips grill-me, supports messy text or screenshot
+    const messyWithLines = buildAiPlaylistPrompt(
+      blankContext({
+        brand,
+        preset: 'reformat-messy',
+        rawLines: '1) Billy Joel - Piano Man (Lyrics) 5:37\nFleetwood Mac - Dreams',
+      })
+    );
+    assert.match(messyWithLines, /without\*\* running a Q&A or grill-me interview/);
+    assert.match(messyWithLines, /Do not ask follow-up questions/);
+    assert.match(messyWithLines, /Billy Joel - Piano Man \(Lyrics\) 5:37/);
+    assert.match(messyWithLines, /Artist - Title : <category>/);
+
+    const messyBlank = buildAiPlaylistPrompt(
+      blankContext({
+        brand,
+        preset: 'reformat-messy',
+      })
+    );
+    assert.match(messyBlank, /paste my unformatted song list, raw notes, or playlist screenshot/);
+
+    // Mood & Occasion Mix
+    const moodWithName = buildAiPlaylistPrompt(
+      blankContext({
+        brand,
+        preset: 'mood-occasion',
+        playlistName: 'Sunday Coffee Shop',
+      })
+    );
+    assert.match(moodWithName, /Mood & Occasion Mix/);
+    assert.match(moodWithName, /do NOT re-ask what the occasion is/);
+    assert.match(moodWithName, /grill me with 2–4 quick-pick refinement questions/);
+
+    const moodBlank = buildAiPlaylistPrompt(
+      blankContext({
+        brand,
+        preset: 'mood-occasion',
+      })
+    );
+    assert.match(moodBlank, /ask me what \*\*mood, activity, or occasion\*\*/);
   }
 });

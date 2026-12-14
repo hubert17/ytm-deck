@@ -18,6 +18,8 @@ import { isPoordooytifyPlugin, pluginUsername } from '@/utils/clientContext.ts';
 import { resolveEffectiveCategory } from '@/utils/categories.ts';
 import { buildNonAtvCleanTitle } from '@/utils/parserPreview.ts';
 
+export type ResolvePhase = 'idle' | 'queued' | 'resolving' | 'verifying' | 'publishing';
+
 export const useGeneratorStore = defineStore('generator', () => {
   const mode = ref<'new' | 'append'>('new');
   const activeDraftId = ref<string | null>(null);
@@ -64,11 +66,32 @@ export const useGeneratorStore = defineStore('generator', () => {
   );
 
   const resolving = ref(false);
+  const resolvePhase = ref<ResolvePhase>('idle');
   const resolveProgressCompleted = ref(0);
   const resolveProgressTotal = ref(0);
   const resolveStatusMessage = ref('');
   const resolvedRows = ref<ResolvedTrackRow[]>([]);
   const resolveSummary = ref<ResolveSummary | null>(null);
+
+  const resolveProgressPercent = computed(() => {
+    switch (resolvePhase.value) {
+      case 'idle':
+        return 0;
+      case 'queued':
+        return 6;
+      case 'resolving': {
+        if (resolveProgressTotal.value > 0) {
+          const ratio = resolveProgressCompleted.value / resolveProgressTotal.value;
+          return Math.min(90, Math.max(8, Math.round(8 + ratio * 82)));
+        }
+        return 12;
+      }
+      case 'verifying':
+        return 94;
+      case 'publishing':
+        return 97;
+    }
+  });
 
   const publishing = ref(false);
   const publishProgressCompleted = ref(0);
@@ -141,6 +164,7 @@ export const useGeneratorStore = defineStore('generator', () => {
     }
     resolvedRows.value = [];
     resolveSummary.value = null;
+    resolvePhase.value = 'idle';
     publishResult.value = null;
     activeDownloadBatchId.value = null;
     lastPublishedDownloadSignature.value = null;
@@ -148,6 +172,20 @@ export const useGeneratorStore = defineStore('generator', () => {
     pendingConflictCheck.value = null;
     defaultCategory.value = null;
     loadingVideoAlts.value = {};
+    actionError.value = null;
+  }
+
+  function clearResolveState() {
+    resolvedRows.value = [];
+    resolveSummary.value = null;
+    resolvePhase.value = 'idle';
+    resolveProgressCompleted.value = 0;
+    resolveProgressTotal.value = 0;
+    resolveStatusMessage.value = '';
+    publishResult.value = null;
+    activeDownloadBatchId.value = null;
+    lastPublishedDownloadSignature.value = null;
+    pendingConflictCheck.value = null;
     actionError.value = null;
   }
 
@@ -169,6 +207,10 @@ export const useGeneratorStore = defineStore('generator', () => {
     rawLines.value = '';
     resolvedRows.value = [];
     resolveSummary.value = null;
+    resolvePhase.value = 'idle';
+    resolveProgressCompleted.value = 0;
+    resolveProgressTotal.value = 0;
+    resolveStatusMessage.value = '';
     publishResult.value = null;
     actionError.value = null;
   }
@@ -323,7 +365,7 @@ export const useGeneratorStore = defineStore('generator', () => {
     await playlistStore.refreshQuota();
   }
 
-  async function startResolve() {
+  async function startResolve(options?: { forceAutoPublish?: boolean }) {
     const playlistStore = usePlaylistStore();
     const authStore = useAuthStore();
     actionError.value = null;
@@ -333,6 +375,7 @@ export const useGeneratorStore = defineStore('generator', () => {
     resolvedRows.value = [];
     resolveSummary.value = null;
     resolving.value = true;
+    resolvePhase.value = 'queued';
     resolveProgressCompleted.value = 0;
     resolveProgressTotal.value = 0;
     resolveStatusMessage.value = 'Starting song resolution...';
@@ -363,9 +406,11 @@ export const useGeneratorStore = defineStore('generator', () => {
         },
         (ev) => {
           if (ev.eventType === 'queued') {
+            resolvePhase.value = 'queued';
             resolveProgressTotal.value = ev.total;
             resolveStatusMessage.value = ev.message;
           } else if (ev.eventType === 'lineResolved') {
+            resolvePhase.value = 'resolving';
             lastCompleted = ev.completed;
             lastTotal = ev.total;
             pendingBatch.push(ev.row);
@@ -378,6 +423,7 @@ export const useGeneratorStore = defineStore('generator', () => {
             }
           } else if (ev.eventType === 'verifyingBatch') {
             flushBatch();
+            resolvePhase.value = 'verifying';
             resolveStatusMessage.value = ev.message;
           }
         }
@@ -393,7 +439,10 @@ export const useGeneratorStore = defineStore('generator', () => {
       resolveStatusMessage.value = `Matched ${result.summary.matchedCount} of ${result.summary.totalLines} lines.`;
       await playlistStore.refreshQuota();
 
-      if (autoPublish.value && includedMatchedRows.value.length > 0) {
+      const shouldAutoPublish = Boolean(options?.forceAutoPublish || autoPublish.value);
+      if (shouldAutoPublish && includedMatchedRows.value.length > 0) {
+        resolvePhase.value = 'publishing';
+        resolveStatusMessage.value = 'Adding to queue...';
         if (isPoordooytifyPlugin) {
           await requestDownloadResolved();
         } else if (authStore.status.connected) {
@@ -404,6 +453,7 @@ export const useGeneratorStore = defineStore('generator', () => {
       actionError.value = e instanceof Error ? e.message : String(e);
     } finally {
       resolving.value = false;
+      resolvePhase.value = 'idle';
     }
   }
 
@@ -642,8 +692,10 @@ export const useGeneratorStore = defineStore('generator', () => {
     verifyAutoGenerated,
     autoPublish,
     resolving,
+    resolvePhase,
     resolveProgressCompleted,
     resolveProgressTotal,
+    resolveProgressPercent,
     resolveStatusMessage,
     resolvedRows,
     resolveSummary,
@@ -659,6 +711,7 @@ export const useGeneratorStore = defineStore('generator', () => {
     duplicateInPlaylistRows,
     setAppendTarget,
     loadDraft,
+    clearResolveState,
     resetAll,
     saveAsDraft,
     swapCandidate,

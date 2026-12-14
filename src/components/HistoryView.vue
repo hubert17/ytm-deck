@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import {
+  ArrowLeft,
   Bookmark,
   Check,
   Copy,
@@ -85,11 +86,22 @@ async function handleResume(entry: RunHistoryEntry) {
   <div class="space-y-6">
     <!-- Saved Drafts -->
     <section class="sm:rounded-2xl sm:border sm:border-[var(--border)] sm:bg-[var(--card)] sm:p-5 sm:shadow-xs space-y-4">
-      <div>
-        <h2 class="text-base font-semibold">Saved Drafts</h2>
-        <p class="text-xs text-[var(--muted-foreground)]">
-          Reopen unfinished song lists or drafts saved before publishing.
-        </p>
+      <div class="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2 class="text-base font-semibold">Saved Drafts</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">
+            Reopen unfinished song lists or drafts saved before publishing.
+          </p>
+        </div>
+        <Button
+          v-if="isPoordooytifyPlugin"
+          variant="ghost"
+          size="sm"
+          @click="emit('navigateGenerator')"
+        >
+          <ArrowLeft class="h-3.5 w-3.5" />
+          Back
+        </Button>
       </div>
 
       <div

@@ -35,3 +35,18 @@ export async function copyTextToClipboard(text: string): Promise<void> {
 
   throw new Error('Could not copy to clipboard. Please copy manually from the prompt preview.');
 }
+
+/**
+ * Read plain text from the system clipboard.
+ * Throws if the Clipboard read API is unavailable or blocked by the browser/WebView.
+ */
+export async function readTextFromClipboard(): Promise<string> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      throw new Error('Clipboard read unavailable');
+    }
+  }
+  throw new Error('Clipboard read unavailable');
+}

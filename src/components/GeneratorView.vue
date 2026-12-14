@@ -7,22 +7,35 @@ import {
   CheckCircle2,
   ExternalLink,
   Eye,
+  FilePlus2,
   FolderOpen,
   Loader2,
+  MoreVertical,
   PlusSquare,
   RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
   Trash2,
-  WandSparkles,
   X,
 } from '@lucide/vue';
+import {
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuItemIndicator,
+  DropdownMenuPortal,
+  DropdownMenuRoot,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from 'reka-ui';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import Dialog from '@/components/ui/Dialog.vue';
 import AiPromptModal from '@/components/AiPromptModal.vue';
+import AiPromptSplitButton from '@/components/AiPromptSplitButton.vue';
 import ResolveReviewTable from '@/components/ResolveReviewTable.vue';
+import SimpleSongList from '@/components/SimpleSongList.vue';
 import { useGeneratorStore } from '@/stores/generatorStore.ts';
 import { usePlaylistStore } from '@/stores/playlistStore.ts';
 import { useAuthStore } from '@/stores/authStore.ts';
@@ -32,7 +45,12 @@ import {
   pickDownloadFolder,
   platformModeRef,
 } from '@/services/platform.ts';
-import { AI_CHAT_TARGETS, buildAiPlaylistPrompt } from '@/utils/aiPrompt.ts';
+import {
+  AI_CHAT_TARGETS,
+  AI_PROMPT_ALL_PRESETS,
+  buildAiPlaylistPrompt,
+  type AiPromptPreset,
+} from '@/utils/aiPrompt.ts';
 import {
   isPoordooytifyPlugin,
   pluginUsername,
@@ -41,11 +59,12 @@ import {
 import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { joinPlaylistM3u8PreviewPath, stripIllegalFilenameChars } from '@/utils/downloadPaths.ts';
 import { CATEGORY_OPTION_GROUPS } from '@/utils/categories.ts';
-import { previewTracklist } from '@/utils/parserPreview.ts';
+import { parseSimpleSongRows, previewTracklist } from '@/utils/parserPreview.ts';
 import { useConfirmAction, useTransientFlag } from '@/utils/useTransientFlag.ts';
 
 const emit = defineEmits<{
   (e: 'navigateDownloads'): void;
+  (e: 'navigateDrafts'): void;
 }>();
 
 const gen = useGeneratorStore();
@@ -58,11 +77,34 @@ const { active: aiPromptCopied, trigger: triggerAiPromptCopied } = useTransientF
 const { confirmingKey, requestOrConfirm } = useConfirmAction(3000);
 const aiPromptModalOpen = ref(false);
 const showAiCopiedGuide = ref(false);
+const lastCopiedPreset = ref<AiPromptPreset>('curator');
 const libraryBaseDirInput = ref('');
 const PLAYLIST_NAME_MAX_RECOMMENDED = 32;
 const isPlaylistNameLong = computed(
   () => gen.playlistName.length > PLAYLIST_NAME_MAX_RECOMMENDED
 );
+
+const PLUGIN_VIEW_MODE_KEY = 'ytm-deck:plugin-view-mode';
+const pluginViewMode = ref<'simple' | 'advanced'>(
+  typeof localStorage !== 'undefined' &&
+    localStorage.getItem(PLUGIN_VIEW_MODE_KEY) === 'advanced'
+    ? 'advanced'
+    : 'simple'
+);
+const isSimpleView = computed(
+  () => isPoordooytifyPlugin && pluginViewMode.value === 'simple'
+);
+
+function setPluginViewMode(next: 'simple' | 'advanced') {
+  pluginViewMode.value = next;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PLUGIN_VIEW_MODE_KEY, next);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 watch(
   () => gen.mode,
@@ -151,9 +193,44 @@ async function handleConflictReplace() {
 }
 
 const preview = computed(() => previewTracklist(debouncedRawLines.value));
+const simpleSongRows = computed(() => parseSimpleSongRows(gen.rawLines));
 const hasEditorContent = computed(
   () => Boolean(gen.rawLines.trim() || gen.resolvedRows.length > 0 || gen.playlistName.trim())
 );
+
+const isSimpleBusy = computed(() => gen.resolving || gen.startingDownload);
+const simpleProgressLabel = computed(() => {
+  if (gen.resolvePhase === 'publishing' || gen.startingDownload) {
+    return 'Adding to queue...';
+  }
+  if (gen.resolvePhase === 'verifying') {
+    return 'Verifying studio tracks...';
+  }
+  if (gen.resolvePhase === 'resolving' && gen.resolveProgressTotal > 0) {
+    return `Finding songs (${gen.resolveProgressCompleted}/${gen.resolveProgressTotal})...`;
+  }
+  return 'Preparing song list...';
+});
+
+function handleSimpleLinesUpdate(nextRaw: string) {
+  gen.rawLines = nextRaw;
+  gen.clearResolveState();
+}
+
+async function handleSimpleFindSongs() {
+  if (isSimpleBusy.value || simpleSongRows.value.length === 0) return;
+  await gen.startResolve({ forceAutoPublish: true });
+  if (gen.activeDownloadBatchId) {
+    emit('navigateDownloads');
+  }
+}
+
+async function handleSimpleQueueResolved() {
+  const batch = await gen.requestDownloadResolved();
+  if (batch) {
+    emit('navigateDownloads');
+  }
+}
 
 async function handleSaveDraft() {
   try {
@@ -243,7 +320,65 @@ function handlePlaylistNameInput(e: Event) {
   gen.playlistName = cleaned;
 }
 
-async function handleCopyAiPrompt() {
+const copiedButtonLabel = computed(() => {
+  if (!aiPromptCopied.value) return null;
+  const meta = AI_PROMPT_ALL_PRESETS.find((p) => p.id === lastCopiedPreset.value);
+  return meta?.copiedLabel ?? 'Prompt Copied!';
+});
+
+const pluginAiButtonLabel = computed(() => {
+  if (isSimpleView.value) {
+    return simpleSongRows.value.length > 0 ? 'Ask AI for More Songs' : 'Ask AI for Songs';
+  }
+  return gen.rawLines.trim()
+    ? 'Need more songs? Copy AI Prompt'
+    : 'Need song ideas? Copy AI Prompt';
+});
+
+const aiCopiedGuideTitle = computed(() => {
+  switch (lastCopiedPreset.value) {
+    case 'greatest-hits':
+      return 'Greatest Hits prompt copied!';
+    case 'reformat-messy':
+      return 'Reformat prompt copied!';
+    case 'mood-occasion':
+      return 'Mood & Occasion prompt copied!';
+    default:
+      return 'Prompt copied!';
+  }
+});
+
+const aiCopiedGuideMessage = computed(() => {
+  const pasteAction = isSimpleView.value
+    ? simpleSongRows.value.length > 0
+      ? 'copy the generated song list, then tap Paste More below.'
+      : 'copy the generated song list, then tap Paste Songs below.'
+    : 'then paste the generated song list below.';
+
+  switch (lastCopiedPreset.value) {
+    case 'reformat-messy':
+      return isSimpleView.value
+        ? `Paste it into ChatGPT or Gemini along with your messy song list or screenshot, ${
+            simpleSongRows.value.length > 0
+              ? 'copy the cleaned list, then tap Paste More below.'
+              : 'copy the cleaned list, then tap Paste Songs below.'
+          }`
+        : 'Paste it into ChatGPT or Gemini along with your messy song list or screenshot, then paste the cleaned list below.';
+    case 'greatest-hits':
+      return `Paste it into ChatGPT or Gemini, answer the quick questions, ${pasteAction}`;
+    default:
+      return `Paste it into ChatGPT or Gemini, answer the quick questions, ${pasteAction}`;
+  }
+});
+
+function openPromptPreview(preset?: AiPromptPreset) {
+  if (preset) {
+    lastCopiedPreset.value = preset;
+  }
+  aiPromptModalOpen.value = true;
+}
+
+async function handleCopyAiPrompt(preset: AiPromptPreset = 'curator') {
   const prompt = buildAiPlaylistPrompt({
     mode: gen.mode,
     playlistName: gen.playlistName,
@@ -253,10 +388,12 @@ async function handleCopyAiPrompt() {
     rawLines: gen.rawLines,
     includeContext: true,
     brand: isPoordooytifyPlugin ? 'poordooytify' : 'ytm-deck',
+    preset,
   });
   try {
     await copyTextToClipboard(prompt);
     gen.actionError = null;
+    lastCopiedPreset.value = preset;
     triggerAiPromptCopied();
     if (isPoordooytifyPlugin) {
       showAiCopiedGuide.value = true;
@@ -327,42 +464,88 @@ async function handleCopyAiPrompt() {
         </div>
       </div>
 
+      <!-- Plugin Toolbar (New / Open / Save / More) -->
+      <div
+        v-if="isPoordooytifyPlugin"
+        class="flex items-center justify-end gap-1.5 border-b border-[var(--border)] pb-3"
+      >
+        <Button
+          :variant="confirmingKey === 'clear' ? 'danger' : 'ghost'"
+          size="sm"
+          :disabled="!hasEditorContent"
+          @click="handleClear"
+        >
+          <FilePlus2 class="h-3.5 w-3.5" />
+          {{ confirmingKey === 'clear' ? 'Confirm New?' : 'New' }}
+        </Button>
+        <Button variant="ghost" size="sm" @click="emit('navigateDrafts')">
+          <FolderOpen class="h-3.5 w-3.5" />
+          Open
+        </Button>
+        <Button variant="outline" size="sm" :disabled="!gen.rawLines.trim()" @click="handleSaveDraft">
+          <Check v-if="draftSavedFeedback" class="h-3.5 w-3.5 text-emerald-500" />
+          <BookmarkPlus v-else class="h-3.5 w-3.5" />
+          {{ draftSavedFeedback ? 'Saved!' : 'Save' }}
+        </Button>
+
+        <DropdownMenuRoot>
+          <DropdownMenuTrigger as-child>
+            <Button
+              variant="ghost"
+              size="icon"
+              class="h-8 w-8"
+              aria-label="More options"
+              title="More options"
+            >
+              <MoreVertical class="h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuPortal>
+            <DropdownMenuContent
+              align="end"
+              :side-offset="6"
+              class="z-50 w-56 rounded-xl border border-[var(--border)] bg-[var(--card)] p-1.5 text-[var(--card-foreground)] shadow-xl focus:outline-none"
+            >
+              <DropdownMenuCheckboxItem
+                :model-value="pluginViewMode === 'advanced'"
+                class="relative flex items-center gap-2 rounded-lg py-2 pr-2.5 pl-8 text-xs font-medium outline-none cursor-pointer data-[highlighted]:bg-[var(--muted)]"
+                @update:model-value="setPluginViewMode($event ? 'advanced' : 'simple')"
+              >
+                <span class="pointer-events-none absolute left-2.5 flex h-3.5 w-3.5 items-center justify-center">
+                  <DropdownMenuItemIndicator>
+                    <Check class="h-3.5 w-3.5 text-[var(--primary)]" />
+                  </DropdownMenuItemIndicator>
+                </span>
+                <span>Advanced View</span>
+              </DropdownMenuCheckboxItem>
+
+              <DropdownMenuItem
+                class="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium outline-none cursor-pointer data-[highlighted]:bg-[var(--muted)]"
+                @select="openPromptPreview()"
+              >
+                <Eye class="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
+                <span>Preview AI Prompt</span>
+              </DropdownMenuItem>
+
+              <template v-if="isSimpleView && gen.rowCounts.skipped > 0">
+                <DropdownMenuSeparator class="my-1 h-px bg-[var(--border)]" />
+                <DropdownMenuItem
+                  class="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-amber-700 dark:text-amber-300 outline-none cursor-pointer data-[highlighted]:bg-[var(--muted)]"
+                  @select="setPluginViewMode('advanced')"
+                >
+                  <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+                  <span>Review Skipped Songs ({{ gen.rowCounts.skipped }})</span>
+                </DropdownMenuItem>
+              </template>
+            </DropdownMenuContent>
+          </DropdownMenuPortal>
+        </DropdownMenuRoot>
+      </div>
+
       <!-- Playlist Metadata Form -->
       <div v-if="gen.mode === 'new' || isPoordooytifyPlugin" class="grid gap-4 sm:grid-cols-3">
         <div :class="[isPoordooytifyPlugin ? 'sm:col-span-3' : 'sm:col-span-2', 'space-y-1.5']">
-          <div v-if="isPoordooytifyPlugin" class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <label class="text-xs font-medium text-[var(--muted-foreground)]">Playlist Name</label>
-              <span
-                v-if="gen.playlistName.length > 0"
-                :class="[
-                  'text-[11px] tabular-nums',
-                  isPlaylistNameLong
-                    ? 'font-semibold text-orange-600 dark:text-orange-400'
-                    : 'text-[var(--muted-foreground)]',
-                ]"
-              >
-                {{ gen.playlistName.length }}/{{ PLAYLIST_NAME_MAX_RECOMMENDED }}
-              </span>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <Button variant="outline" size="sm" :disabled="!gen.rawLines.trim()" @click="handleSaveDraft">
-                <Check v-if="draftSavedFeedback" class="h-3.5 w-3.5 text-emerald-500" />
-                <BookmarkPlus v-else class="h-3.5 w-3.5" />
-                {{ draftSavedFeedback ? 'Draft Saved!' : 'Save Draft' }}
-              </Button>
-              <Button
-                :variant="confirmingKey === 'clear' ? 'danger' : 'ghost'"
-                size="sm"
-                :disabled="!hasEditorContent"
-                @click="handleClear"
-              >
-                <RotateCcw class="h-3.5 w-3.5" />
-                {{ confirmingKey === 'clear' ? 'Confirm Clear?' : 'Clear' }}
-              </Button>
-            </div>
-          </div>
-          <div v-else class="flex items-center justify-between gap-2">
+          <div class="flex items-center justify-between gap-2">
             <label class="text-xs font-medium text-[var(--muted-foreground)]">Playlist Name</label>
             <span
               v-if="gen.playlistName.length > 0"
@@ -516,12 +699,17 @@ async function handleCopyAiPrompt() {
       </div>
 
       <!-- Song List Editor -->
-      <div class="space-y-2">
+      <div class="space-y-2.5">
         <template v-if="isPoordooytifyPlugin">
           <div class="space-y-1">
             <div class="flex items-center justify-between gap-2">
               <label class="text-xs font-semibold text-[var(--foreground)]">Song List</label>
-              <div class="flex flex-wrap items-center justify-end gap-1.5">
+              <div v-if="isSimpleView" class="flex items-center gap-1.5">
+                <Badge tone="neutral">
+                  {{ simpleSongRows.length }} {{ simpleSongRows.length === 1 ? 'song' : 'songs' }}
+                </Badge>
+              </div>
+              <div v-else class="flex flex-wrap items-center justify-end gap-1.5">
                 <Badge tone="neutral">{{ preview.validLines }} songs</Badge>
                 <Badge v-if="preview.categorizedLines > 0" tone="accent">
                   {{ preview.categorizedLines }} categorized
@@ -534,27 +722,18 @@ async function handleCopyAiPrompt() {
                 </Badge>
               </div>
             </div>
-            <p class="text-[11px] text-[var(--muted-foreground)]">
+            <p v-if="!isSimpleView" class="text-[11px] text-[var(--muted-foreground)]">
               One per line: <code class="font-mono">Artist - Title</code>
             </p>
           </div>
 
-          <Button
-            variant="outline"
+          <AiPromptSplitButton
             size="lg"
-            class="w-full justify-center border-[var(--accent-border)] bg-[var(--accent-bg)]/40 hover:bg-[var(--accent-bg)]/70"
-            @click="handleCopyAiPrompt"
-          >
-            <Check v-if="aiPromptCopied" class="h-4 w-4 text-emerald-500" />
-            <WandSparkles v-else class="h-4 w-4 text-[var(--accent-fg)]" />
-            {{
-              aiPromptCopied
-                ? 'Prompt Copied!'
-                : gen.rawLines.trim()
-                  ? 'Need more songs? Copy AI Prompt'
-                  : 'Need song ideas? Copy AI Prompt'
-            }}
-          </Button>
+            variant="accent"
+            :primary-label="pluginAiButtonLabel"
+            :copied-label="copiedButtonLabel"
+            @copy="handleCopyAiPrompt"
+          />
 
           <div
             v-if="showAiCopiedGuide"
@@ -565,10 +744,10 @@ async function handleCopyAiPrompt() {
                 <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
                 <div class="space-y-0.5">
                   <div class="font-semibold text-emerald-700 dark:text-emerald-300">
-                    Prompt copied!
+                    {{ aiCopiedGuideTitle }}
                   </div>
                   <p class="text-[var(--muted-foreground)] leading-relaxed">
-                    Paste it into ChatGPT or Gemini, answer the quick questions, then paste the generated song list below.
+                    {{ aiCopiedGuideMessage }}
                   </p>
                 </div>
               </div>
@@ -582,7 +761,7 @@ async function handleCopyAiPrompt() {
               </button>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2 pt-0.5">
+            <div class="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-0.5">
               <Button
                 v-for="target in AI_CHAT_TARGETS"
                 :key="target.id"
@@ -619,45 +798,164 @@ async function handleCopyAiPrompt() {
               >
                 Not sure what to add?
               </span>
-              <Button
-                variant="outline"
+              <AiPromptSplitButton
                 size="sm"
-                title="Copy AI curation prompt for Gemini or ChatGPT"
-                @click="handleCopyAiPrompt"
-              >
-                <Check v-if="aiPromptCopied" class="h-3.5 w-3.5 text-emerald-500" />
-                <WandSparkles v-else class="h-3.5 w-3.5" />
-                {{ aiPromptCopied ? 'Prompt Copied!' : 'Copy AI Prompt' }}
-              </Button>
+                variant="outline"
+                primary-label="Copy AI Prompt"
+                :copied-label="copiedButtonLabel"
+                @copy="handleCopyAiPrompt"
+              />
               <Button
                 variant="ghost"
                 size="icon"
                 class="h-8 w-8"
                 aria-label="Preview AI prompt"
                 title="Preview AI prompt & open Gemini/ChatGPT"
-                @click="aiPromptModalOpen = true"
+                @click="openPromptPreview()"
               >
                 <Eye class="h-3.5 w-3.5" />
               </Button>
             </div>
           </div>
         </div>
-        <textarea
-          v-model="gen.rawLines"
-          rows="9"
-          wrap="off"
-          class="w-full whitespace-pre overflow-auto rounded-xl border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] p-3 sm:p-3.5 font-mono text-sm sm:text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-          placeholder="James Ingram - Just Once : 1980s, slow&#10;Ric Segreto - Don't Know What To Do : OPM, 1980s, slow&#10;YOASOBI - Idol : Japanese&#10;Fleetwood Mac - Dreams"
-          @keydown.ctrl.enter.prevent="handleEditorShortcut"
-          @keydown.meta.enter.prevent="handleEditorShortcut"
+
+        <SimpleSongList
+          v-if="isSimpleView"
+          :raw-lines="gen.rawLines"
+          :disabled="isSimpleBusy"
+          @update:raw-lines="handleSimpleLinesUpdate"
+          @pasted="showAiCopiedGuide = false"
         />
-        <p class="text-[11px] text-[var(--muted-foreground)]">
-          Tip: <span class="hidden sm:inline">Press <kbd class="rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px]">Ctrl+Enter</kbd> to resolve. </span>Optional category suffix: <code class="font-mono">: 1980s, slow</code> or <code class="font-mono">: OPM, 1980s, slow</code>. Add <code class="font-mono">(Live)</code> or <code class="font-mono">(Acoustic)</code> only when you want non-studio versions.
-        </p>
+
+        <template v-else>
+          <textarea
+            v-model="gen.rawLines"
+            rows="9"
+            wrap="off"
+            class="w-full whitespace-pre overflow-auto rounded-xl border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] p-3 sm:p-3.5 font-mono text-sm sm:text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
+            placeholder="James Ingram - Just Once : 1980s, slow&#10;Ric Segreto - Don't Know What To Do : OPM, 1980s, slow&#10;YOASOBI - Idol : Japanese&#10;Fleetwood Mac - Dreams"
+            @paste="showAiCopiedGuide = false"
+            @keydown.ctrl.enter.prevent="handleEditorShortcut"
+            @keydown.meta.enter.prevent="handleEditorShortcut"
+          />
+          <p class="text-[11px] text-[var(--muted-foreground)]">
+            Tip: <span class="hidden sm:inline">Press <kbd class="rounded border border-[var(--border)] bg-[var(--muted)] px-1 py-0.5 font-mono text-[10px]">Ctrl+Enter</kbd> to resolve. </span>Optional category suffix: <code class="font-mono">: 1980s, slow</code> or <code class="font-mono">: OPM, 1980s, slow</code>. Add <code class="font-mono">(Live)</code> or <code class="font-mono">(Acoustic)</code> only when you want non-studio versions.
+          </p>
+        </template>
       </div>
 
       <!-- Matching Options & CTA -->
-      <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <template v-if="isSimpleView">
+        <div class="space-y-3 pt-1">
+          <button
+            type="button"
+            :disabled="isSimpleBusy || simpleSongRows.length === 0"
+            :class="[
+              'relative overflow-hidden w-full rounded-xl h-11 px-5 text-sm font-semibold shadow-sm transition-all flex items-center justify-center',
+              isSimpleBusy
+                ? 'bg-[var(--muted-foreground)]/40 text-white cursor-wait shadow-none'
+                : simpleSongRows.length > 0
+                  ? 'bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-[var(--primary-foreground)] cursor-pointer active:scale-[0.99]'
+                  : 'bg-[var(--primary)]/50 text-[var(--primary-foreground)]/80 cursor-not-allowed shadow-none',
+            ]"
+            @click="handleSimpleFindSongs"
+          >
+            <div
+              v-if="isSimpleBusy"
+              class="absolute inset-y-0 left-0 bg-[var(--primary)] transition-[width] duration-300 ease-out"
+              :style="{ width: `${Math.max(6, Math.min(100, gen.resolveProgressPercent))}%` }"
+            />
+            <span class="relative z-10 flex items-center justify-center gap-2 max-w-full">
+              <Loader2 v-if="isSimpleBusy" class="h-4 w-4 animate-spin shrink-0" />
+              <Search v-else class="h-4 w-4 shrink-0" />
+              <span class="truncate">
+                {{ isSimpleBusy ? simpleProgressLabel : 'Find Songs' }}
+              </span>
+              <span
+                v-if="isSimpleBusy"
+                class="shrink-0 tabular-nums font-bold"
+              >
+                {{ gen.resolveProgressPercent }}%
+              </span>
+            </span>
+          </button>
+          <span class="sr-only" role="status" aria-live="polite">
+            {{ isSimpleBusy ? `${simpleProgressLabel} ${gen.resolveProgressPercent}%` : '' }}
+          </span>
+
+          <!-- Simple View Completion Summary & Queue Shortcut -->
+          <div
+            v-if="!isSimpleBusy && (gen.resolveSummary || gen.resolvedRows.length > 0)"
+            :class="[
+              'flex flex-col gap-2.5 rounded-xl border p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between',
+              gen.activeDownloadBatchId
+                ? 'border-emerald-500/35 bg-emerald-500/10'
+                : gen.rowCounts.includedMatched > 0
+                  ? 'border-[var(--border)] bg-[var(--muted)]/50'
+                  : 'border-amber-500/35 bg-amber-500/10',
+            ]"
+          >
+            <div class="flex items-start gap-2 min-w-0">
+              <CheckCircle2
+                v-if="gen.activeDownloadBatchId || gen.rowCounts.includedMatched > 0"
+                class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500"
+              />
+              <AlertTriangle
+                v-else
+                class="mt-0.5 h-4 w-4 shrink-0 text-amber-500"
+              />
+              <div class="space-y-0.5 min-w-0">
+                <div class="font-semibold text-[var(--foreground)]">
+                  <template v-if="gen.activeDownloadBatchId">
+                    Queued {{ gen.rowCounts.includedMatched }} of {{ gen.rowCounts.total }} songs
+                  </template>
+                  <template v-else-if="gen.rowCounts.includedMatched > 0">
+                    Found {{ gen.rowCounts.includedMatched }} of {{ gen.rowCounts.total }} songs
+                  </template>
+                  <template v-else>
+                    Couldn't find studio matches for these songs
+                  </template>
+                </div>
+                <p
+                  v-if="gen.rowCounts.skipped > 0"
+                  class="text-[var(--muted-foreground)]"
+                >
+                  {{ gen.rowCounts.skipped }} song{{ gen.rowCounts.skipped === 1 ? ' was' : 's were' }} skipped.
+                </p>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-end gap-2 shrink-0">
+              <Button
+                v-if="gen.activeDownloadBatchId"
+                variant="primary"
+                size="sm"
+                @click="emit('navigateDownloads')"
+              >
+                View Queue
+              </Button>
+              <Button
+                v-else-if="gen.rowCounts.includedMatched > 0"
+                variant="primary"
+                size="sm"
+                @click="handleSimpleQueueResolved"
+              >
+                Add to Queue
+              </Button>
+              <Button
+                v-if="gen.rowCounts.skipped > 0 || gen.rowCounts.includedMatched === 0"
+                variant="ghost"
+                size="sm"
+                @click="setPluginViewMode('advanced')"
+              >
+                {{ gen.rowCounts.includedMatched === 0 ? 'Review in Advanced View' : `Review ${gen.rowCounts.skipped} skipped` }}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div v-else class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex flex-col gap-2 text-xs">
           <label v-if="!isPoordooytifyPlugin" class="inline-flex items-center gap-2 cursor-pointer">
             <input v-model="gen.verifyAutoGenerated" type="checkbox" class="h-4 w-4 accent-[var(--primary)]" />
@@ -716,8 +1014,8 @@ async function handleCopyAiPrompt() {
       </div>
     </section>
 
-    <ResolveReviewTable @navigate-downloads="emit('navigateDownloads')" />
-    <AiPromptModal v-model:open="aiPromptModalOpen" />
+    <ResolveReviewTable v-if="!isSimpleView" @navigate-downloads="emit('navigateDownloads')" />
+    <AiPromptModal v-model:open="aiPromptModalOpen" :initial-preset="lastCopiedPreset" />
 
     <!-- Existing Playlist Conflict Choice Modal -->
     <Dialog

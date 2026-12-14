@@ -9,15 +9,18 @@ import { openExternalUrl } from '@/services/platform.ts';
 import { isPoordooytifyPlugin } from '@/utils/clientContext.ts';
 import {
   AI_CHAT_TARGETS,
+  AI_PROMPT_ALL_PRESETS,
   buildAiPlaylistPrompt,
   summarizeAiPromptContext,
   type AiPromptContext,
+  type AiPromptPreset,
 } from '@/utils/aiPrompt.ts';
 import { copyTextToClipboard } from '@/utils/clipboard.ts';
 import { useTransientFlag } from '@/utils/useTransientFlag.ts';
 
 const props = defineProps<{
   open: boolean;
+  initialPreset?: AiPromptPreset;
 }>();
 
 const emit = defineEmits<{
@@ -26,6 +29,7 @@ const emit = defineEmits<{
 
 const gen = useGeneratorStore();
 const includeContext = ref(true);
+const selectedPreset = ref<AiPromptPreset>('curator');
 const copyError = ref<string | null>(null);
 const { active: copied, trigger: triggerCopied } = useTransientFlag(1800);
 
@@ -34,6 +38,7 @@ watch(
   (isOpen) => {
     if (isOpen) {
       includeContext.value = true;
+      selectedPreset.value = props.initialPreset ?? 'curator';
       copyError.value = null;
     }
   }
@@ -48,6 +53,7 @@ const promptContext = computed<AiPromptContext>(() => ({
   rawLines: gen.rawLines,
   includeContext: includeContext.value,
   brand: isPoordooytifyPlugin ? 'poordooytify' : 'ytm-deck',
+  preset: selectedPreset.value,
 }));
 
 const contextSummary = computed(() => summarizeAiPromptContext(promptContext.value));
@@ -73,9 +79,26 @@ async function handleCopy() {
   >
     <div class="space-y-4">
       <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
-        Paste this prompt into Gemini or ChatGPT, answer the quick grill-me options, then paste the
-        generated <code class="font-mono">Artist - Title</code> block back into the Song List editor.
+        Paste this prompt into Gemini or ChatGPT, answer any quick options, then paste the
+        generated <code class="font-mono">Artist - Title</code> list back into the app.
       </p>
+
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          v-for="preset in AI_PROMPT_ALL_PRESETS"
+          :key="preset.id"
+          type="button"
+          :class="[
+            'rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+            selectedPreset === preset.id
+              ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]'
+              : 'border-[var(--border)] bg-[var(--muted)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
+          ]"
+          @click="selectedPreset = preset.id"
+        >
+          {{ preset.shortLabel }}
+        </button>
+      </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2">
         <label class="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import {
-  Bookmark,
   Disc3,
   Download,
   Globe,
@@ -75,7 +74,7 @@ const webBadgeDotClass = computed(() => {
     <div class="mx-auto flex max-w-6xl items-center justify-between gap-2 px-3 py-2 sm:px-4">
       <nav
         aria-label="Plugin navigation"
-        class="grid flex-1 sm:flex-none sm:inline-flex grid-cols-3 items-center gap-1 rounded-xl bg-[var(--muted)] p-1"
+        class="grid flex-1 sm:flex-none sm:inline-flex grid-cols-2 items-center gap-1 rounded-xl bg-[var(--muted)] p-1"
       >
         <button
           type="button"
@@ -109,19 +108,6 @@ const webBadgeDotClass = computed(() => {
             <span class="h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
             {{ downloadStore.activeBatchCount }}
           </span>
-        </button>
-        <button
-          type="button"
-          :class="[
-            'flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
-            activeTab === 'history'
-              ? 'bg-[var(--card)] text-[var(--foreground)] shadow-xs'
-              : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]',
-          ]"
-          @click="emit('update:activeTab', 'history')"
-        >
-          <Bookmark class="h-3.5 w-3.5" />
-          <span>Drafts</span>
         </button>
       </nav>
 

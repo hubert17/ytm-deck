@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { CheckCircle2, X } from '@lucide/vue';
+import { CheckCircle2 } from '@lucide/vue';
 import Button from '@/components/ui/Button.vue';
 import HeaderBar, { type ActiveTab } from '@/components/HeaderBar.vue';
 import GeneratorView from '@/components/GeneratorView.vue';
@@ -98,8 +98,26 @@ watch(effectiveThemePref, (next) => {
 watch(activeTab, (tab) => {
   if (isPoordooytifyPlugin && tab === 'playlists') {
     activeTab.value = 'generator';
+    return;
+  }
+  if (tab === 'downloads') {
+    downloadStore.dismissRecentCompleted();
   }
 });
+
+watch(
+  () => downloadStore.recentCompletedBatch,
+  (batch) => {
+    if (batch && activeTab.value === 'downloads') {
+      downloadStore.dismissRecentCompleted();
+    }
+  }
+);
+
+function handleViewReadyQueue() {
+  downloadStore.dismissRecentCompleted();
+  activeTab.value = 'downloads';
+}
 
 const dataInitialized = ref(false);
 
@@ -209,7 +227,7 @@ onUnmounted(() => {
       ]"
     >
       <div
-        v-if="isPoordooytifyPlugin && downloadStore.recentCompletedBatch"
+        v-if="isPoordooytifyPlugin && downloadStore.recentCompletedBatch && activeTab !== 'downloads'"
         class="mb-4 flex flex-col gap-2.5 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between"
       >
         <div class="flex items-start gap-2.5 min-w-0">
@@ -230,29 +248,21 @@ onUnmounted(() => {
             </p>
           </div>
         </div>
-        <div class="flex items-center justify-end gap-2 shrink-0">
+        <div class="flex items-center justify-end shrink-0">
           <Button
-            v-if="activeTab !== 'downloads'"
             variant="outline"
             size="sm"
-            @click="activeTab = 'downloads'"
+            @click="handleViewReadyQueue"
           >
             View Queue
           </Button>
-          <button
-            type="button"
-            aria-label="Dismiss playlist ready message"
-            class="rounded p-1 text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
-            @click="downloadStore.dismissRecentCompleted()"
-          >
-            <X class="h-3.5 w-3.5" />
-          </button>
         </div>
       </div>
 
       <GeneratorView
         v-if="activeTab === 'generator'"
         @navigate-downloads="activeTab = 'downloads'"
+        @navigate-drafts="activeTab = 'history'"
       />
       <PlaylistsView
         v-else-if="activeTab === 'playlists' && !isPoordooytifyPlugin"

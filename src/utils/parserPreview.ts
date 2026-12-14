@@ -8,7 +8,31 @@ export interface TracklistPreviewStats {
   categorizedLines: number;
 }
 
+export interface SimpleSongRow {
+  id: string;
+  rawIndex: number;
+  artistTitle: string;
+  rawLine: string;
+  dedupeKey: string;
+}
+
+export interface AppendClipboardSongsResult {
+  nextRawLines: string;
+  addedCount: number;
+  duplicateCount: number;
+  ignoredCount: number;
+}
+
 const PREFIX_RE = /^(?:\d{1,4}\s*[.)]\s+|[-*•]\s+)/;
+
+function isIgnoredMetaLine(trimmed: string): boolean {
+  return (
+    !trimmed ||
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('```')
+  );
+}
 
 function normalizeSegment(s: string): string {
   return s
@@ -82,6 +106,135 @@ export function previewTracklist(raw: string): TracklistPreviewStats {
     duplicateLines,
     categorizedLines,
   };
+}
+
+/**
+ * Parse raw editor lines into deduplicated rows for Simple View while keeping
+ * each row's underlying raw line (including any `: <category>` suffix).
+ */
+export function parseSimpleSongRows(raw: string): SimpleSongRow[] {
+  const seen = new Set<string>();
+  const rows: SimpleSongRow[] = [];
+  const lines = raw.split(/\r?\n/);
+
+  for (let rawIndex = 0; rawIndex < lines.length; rawIndex += 1) {
+    const rawLine = lines[rawIndex];
+    const trimmed = rawLine.trim();
+    if (isIgnoredMetaLine(trimmed)) continue;
+
+    const cleaned = trimmed.replace(PREFIX_RE, '').replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+
+    const { trackText } = parseInlineCategorySuffix(cleaned);
+    const parts = splitArtistTitle(trackText);
+    if (!parts) continue;
+
+    const dedupeKey = `${normalizeSegment(parts[0])}|${normalizeSegment(parts[1])}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    rows.push({
+      id: `${rawIndex}:${dedupeKey}`,
+      rawIndex,
+      artistTitle: `${parts[0]} - ${parts[1]}`,
+      rawLine,
+      dedupeKey,
+    });
+  }
+
+  return rows;
+}
+
+/**
+ * Append valid `Artist - Title` lines from pasted clipboard text onto `existingRaw`,
+ * stripping markdown fences/numbering, ignoring non-song lines, deduplicating by
+ * normalized `artist|title`, and preserving any `: <category>` suffixes.
+ */
+export function appendClipboardSongs(
+  existingRaw: string,
+  pastedText: string
+): AppendClipboardSongsResult {
+  const seen = new Set<string>(parseSimpleSongRows(existingRaw).map((r) => r.dedupeKey));
+  const acceptedLines: string[] = [];
+  let addedCount = 0;
+  let duplicateCount = 0;
+  let ignoredCount = 0;
+
+  for (const line of pastedText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (isIgnoredMetaLine(trimmed)) continue;
+
+    const cleaned = trimmed.replace(PREFIX_RE, '').replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+
+    const { trackText } = parseInlineCategorySuffix(cleaned);
+    const parts = splitArtistTitle(trackText);
+    if (!parts) {
+      ignoredCount += 1;
+      continue;
+    }
+
+    const dedupeKey = `${normalizeSegment(parts[0])}|${normalizeSegment(parts[1])}`;
+    if (seen.has(dedupeKey)) {
+      duplicateCount += 1;
+      continue;
+    }
+
+    seen.add(dedupeKey);
+    acceptedLines.push(cleaned);
+    addedCount += 1;
+  }
+
+  if (addedCount === 0) {
+    return {
+      nextRawLines: existingRaw,
+      addedCount: 0,
+      duplicateCount,
+      ignoredCount,
+    };
+  }
+
+  const existingTrimmed = existingRaw.replace(/\s+$/, '');
+  const nextRawLines = existingTrimmed
+    ? `${existingTrimmed}\n${acceptedLines.join('\n')}`
+    : acceptedLines.join('\n');
+
+  return {
+    nextRawLines,
+    addedCount,
+    duplicateCount,
+    ignoredCount,
+  };
+}
+
+/**
+ * Remove all lines matching `dedupeKey` from `raw`, preserving all other lines
+ * and their `: <category>` suffixes.
+ */
+export function removeSongFromRawLines(raw: string, dedupeKey: string): string {
+  const kept: string[] = [];
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (isIgnoredMetaLine(trimmed)) {
+      if (trimmed) kept.push(line);
+      continue;
+    }
+    const cleaned = trimmed.replace(PREFIX_RE, '').replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+
+    const { trackText } = parseInlineCategorySuffix(cleaned);
+    const parts = splitArtistTitle(trackText);
+    if (parts) {
+      const key = `${normalizeSegment(parts[0])}|${normalizeSegment(parts[1])}`;
+      if (key === dedupeKey) {
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+
+  return kept.join('\n');
 }
 
 export function estimatePublishQuota(

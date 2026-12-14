@@ -659,23 +659,6 @@ async function openDownloadedFolder(path: string) {
           </Badge>
           <Badge v-if="activeDownloadBatch.m3u8Path" tone="success">.m3u8 saved</Badge>
         </div>
-        <div
-          v-if="
-            isPoordooytifyPlugin &&
-            (activeDownloadBatch.status === 'completed' ||
-              activeDownloadBatch.status === 'completedWithErrors')
-          "
-          class="flex items-start gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300"
-        >
-          <CheckCircle2 class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>
-            {{
-              activeDownloadBatch.status === 'completed'
-                ? `Your music is ready! “${stripOwnerSuffix(activeDownloadBatch.playlistName, pluginUsername)}” is now in your Poordooytify Library playlists.`
-                : `Playlist ready (${activeDownloadBatch.completedCount + activeDownloadBatch.skippedCount}/${activeDownloadBatch.totalTracks} tracks added to “${stripOwnerSuffix(activeDownloadBatch.playlistName, pluginUsername)}”).`
-            }}
-          </span>
-        </div>
         <Progress
           :value="activeDownloadBatch.completedCount + activeDownloadBatch.skippedCount + activeDownloadBatch.failedCount"
           :max="Math.max(1, activeDownloadBatch.totalTracks)"

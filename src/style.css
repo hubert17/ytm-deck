@@ -23,6 +23,8 @@
   --info-bg: rgba(37, 99, 235, 0.12);
   --info-fg: #1d4ed8;
   --info-border: rgba(37, 99, 235, 0.28);
+  --scrollbar-thumb: #94a3b8;
+  --scrollbar-track: #f1f5f9;
 }
 
 .dark {
@@ -45,6 +47,8 @@
   --info-bg: rgba(59, 130, 246, 0.15);
   --info-fg: #60a5fa;
   --info-border: rgba(59, 130, 246, 0.3);
+  --scrollbar-thumb: #64748b;
+  --scrollbar-track: #1b1f29;
 }
 
 html.client-poordooytify {
@@ -117,5 +121,27 @@ html.dark.client-poordooytify {
   html.desktop-app input,
   html.desktop-app textarea {
     cursor: text;
+  }
+}
+
+.simple-song-scroller {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .simple-song-scroller {
+    scrollbar-width: auto;
+  }
+  .simple-song-scroller::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  .simple-song-scroller::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+  .simple-song-scroller::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
   }
 }
