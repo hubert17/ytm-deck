@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildAiPlaylistPrompt,
   extractExistingTracks,
+  isChristmasSeason,
   summarizeAiPromptContext,
   type AiPromptContext,
 } from '../src/utils/aiPrompt.ts';
@@ -45,6 +46,8 @@ test('buildAiPlaylistPrompt returns clean chat-ready prompt without YAML frontma
   assert.match(prompt, /NewJeans - Super Shy : 2020s, upbeat/);
   assert.match(prompt, /Worship \/ Gospel \/ CCM/);
   assert.match(prompt, /Hillsong UNITED - Oceans \(Where Feet May Fail\) : Worship/);
+  assert.match(prompt, /\*\*Christmas \/ Holiday/);
+  assert.match(prompt, /OPM, Christmas/);
   assert.match(prompt, /Verify silently before outputting/);
   assert.match(prompt, /Never output draft\/partial code blocks/);
   assert.match(prompt, /frcalt/);
@@ -158,4 +161,32 @@ test('includeContext: false omits form context while summarizeAiPromptContext st
   assert.match(prompt, /\*\*Playlist title & description:\*\*/);
   assert.equal(prompt.includes('Indie Morning'), false);
   assert.equal(prompt.includes('Phoenix - 1901'), false);
+});
+
+test('Christmas prompt rule stays compact Jan–Aug and expands Sep–Dec for both brands', () => {
+  assert.equal(isChristmasSeason(new Date(2026, 0, 15)), false);
+  assert.equal(isChristmasSeason(new Date(2026, 7, 31)), false);
+  assert.equal(isChristmasSeason(new Date(2026, 8, 1)), true);
+  assert.equal(isChristmasSeason(new Date(2026, 11, 25)), true);
+
+  for (const brand of ['ytm-deck', 'poordooytify'] as const) {
+    const offSeason = buildAiPlaylistPrompt(
+      blankContext({ brand, now: new Date(2026, 4, 15) })
+    );
+    assert.match(
+      offSeason,
+      /\*\*Christmas \/ Holiday:\*\* `Artist - Title : Christmas` \(International\/any language\) or `Artist - Title : OPM, Christmas` \(OPM\) — overrides decade, language, Regional, and Worship\./
+    );
+    assert.equal(offSeason.includes('Mariah Carey'), false);
+    assert.equal(offSeason.includes('Jose Mari Chan'), false);
+    assert.equal(offSeason.includes('Star ng Pasko'), false);
+
+    const inSeason = buildAiPlaylistPrompt(
+      blankContext({ brand, now: new Date(2026, 8, 1) })
+    );
+    assert.match(inSeason, /Christmas \/ Holiday \(International & OPM\)/);
+    assert.match(inSeason, /Mariah Carey - All I Want for Christmas Is You : Christmas/);
+    assert.match(inSeason, /Jose Mari Chan - Christmas in Our Hearts : OPM, Christmas/);
+    assert.match(inSeason, /Star ng Pasko/);
+  }
 });

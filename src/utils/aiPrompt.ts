@@ -20,6 +20,7 @@ export interface AiPromptContext {
   rawLines: string;
   includeContext?: boolean;
   brand?: 'ytm-deck' | 'poordooytify';
+  now?: Date;
 }
 
 export interface AiPromptContextSummary {
@@ -91,7 +92,22 @@ export function summarizeAiPromptContext(ctx: AiPromptContext): AiPromptContextS
   };
 }
 
-function buildBasePrompt(brand: 'ytm-deck' | 'poordooytify'): string {
+/** Returns true during the September–December ("Ber months") holiday season. */
+export function isChristmasSeason(now: Date = new Date()): boolean {
+  return now.getMonth() >= 8;
+}
+
+function buildChristmasCategoryRule(seasonal: boolean): string {
+  if (!seasonal) {
+    return '- **Christmas / Holiday:** `Artist - Title : Christmas` (International/any language) or `Artist - Title : OPM, Christmas` (OPM) — overrides decade, language, Regional, and Worship.';
+  }
+  return `- **Christmas / Holiday (International & OPM):** Dedicated Christmas and holiday-season tracks—including traditional carols, pop/FM Christmas classics, Worship Christmas carols, Japanese/Mandarin/Korean Christmas tracks, and classic winter/New Year holiday staples (e.g., \`Let It Snow!\`, \`Winter Wonderland\`, \`Sleigh Ride\`, \`Auld Lang Syne\`)—always take precedence over regular decade, language, Regional, and Worship folders:
+  - **International / non-OPM Christmas:** \`Artist - Title : Christmas\` (example: \`Mariah Carey - All I Want for Christmas Is You : Christmas\`)
+  - **OPM Christmas (Filipino — Tagalog, English-OPM, PH regional like \`Kasadya Ning Taknaa\`, Ber-months classics, and Christmas Station IDs like \`Star ng Pasko\`):** \`Artist - Title : OPM, Christmas\` (example: \`Jose Mari Chan - Christmas in Our Hearts : OPM, Christmas\`)`;
+}
+
+function buildBasePrompt(brand: 'ytm-deck' | 'poordooytify', christmasSeason: boolean): string {
+  const christmasRule = buildChristmasCategoryRule(christmasSeason);
   if (brand === 'poordooytify') {
     return `Act as an expert FM-radio music curator creating a playlist for **Poordooytify**.
 
@@ -141,6 +157,7 @@ Use these exact category rules after \` : \`:
 - **Japanese / Mandarin:** \`Artist - Title : Japanese\` (example: \`YOASOBI - Idol : Japanese\`) or \`Artist - Title : Mandarin\`
 - **Korean / K-pop:** Treat global/Hallyu K-pop and internationally charted or released Korean songs (e.g., BTS, BLACKPINK, NewJeans, PSY, Wonder Girls, English/global singles) like Western/International tracks using \`Artist - Title : <decade>, <tempo>\` (example: \`NewJeans - Super Shy : 2020s, upbeat\`). Put domestic-only Korean tracks (K-ballads, K-indie, trot, K-drama OSTs, non-global releases) in \`Uncategorized\` (\`Artist - Title : Uncategorized\`).
 - **Worship / Gospel / CCM:** Dedicated Praise & Worship, Gospel, and Contemporary Christian Music (Western or OPM — e.g., Hillsong, Elevation Worship, Victory Worship, Don Moen, Chris Tomlin, CAIN) use \`Artist - Title : Worship\` (example: \`Hillsong UNITED - Oceans (Where Feet May Fail) : Worship\`). Mainstream FM inspirational crossovers (e.g., \`Gary Valenciano - Take Me Out of the Dark\`, \`Lauren Daigle - You Say\`) stay in their regular \`<decade>, <tempo>\` or \`OPM, <decade>, <tempo>\` slot.
+${christmasRule}
 - **Fallback:** \`Artist - Title : Uncategorized\` if era/region cannot be determined cleanly
 
 Follow these formatting and matching rules strictly so Poordooytify resolves studio masters cleanly:
@@ -150,10 +167,7 @@ Follow these formatting and matching rules strictly so Poordooytify resolves stu
 - **Radio sequencing & zero duplicates:** Sequence the tracks like a real FM broadcast with smooth energy and tempo flow while obeying the artist repeat cap and no-back-to-back rule. Never duplicate tracks. If I ask to add more songs later (e.g., "add 50 more"), output only brand-new tracks that do not duplicate anything already listed above.
 - **Verify silently before outputting:** Plan, count, and verify every constraint (exact song count, language/era rules, artist repeat cap, no back-to-back artists, and valid category suffixes) internally before emitting any text. Never output draft/partial code blocks, numbered scratchpads, self-corrections, or commentary—emit ONLY the final requested fenced code block(s) once.`;
   }
-  return BASE_AI_PLAYLIST_PROMPT;
-}
-
-const BASE_AI_PLAYLIST_PROMPT = `Act as an expert FM-radio music curator creating a playlist for **YTM-Deck**.
+  return `Act as an expert FM-radio music curator creating a playlist for **YTM-Deck**.
 
 **About YTM-Deck:** YTM-Deck is a YouTube Music playlist generator and importer. I paste your final list (one \`Artist - Title\` per line) into it, and it resolves each line to official YouTube Music studio Art Tracks (rejecting music videos, live recordings, covers, remixes, and acoustic versions unless explicitly written in the line) before publishing the playlist.
 
@@ -201,6 +215,7 @@ Use these exact category rules after \` : \`:
 - **Japanese / Mandarin:** \`Artist - Title : Japanese\` (example: \`YOASOBI - Idol : Japanese\`) or \`Artist - Title : Mandarin\`
 - **Korean / K-pop:** Treat global/Hallyu K-pop and internationally charted or released Korean songs (e.g., BTS, BLACKPINK, NewJeans, PSY, Wonder Girls, English/global singles) like Western/International tracks using \`Artist - Title : <decade>, <tempo>\` (example: \`NewJeans - Super Shy : 2020s, upbeat\`). Put domestic-only Korean tracks (K-ballads, K-indie, trot, K-drama OSTs, non-global releases) in \`Uncategorized\` (\`Artist - Title : Uncategorized\`).
 - **Worship / Gospel / CCM:** Dedicated Praise & Worship, Gospel, and Contemporary Christian Music (Western or OPM — e.g., Hillsong, Elevation Worship, Victory Worship, Don Moen, Chris Tomlin, CAIN) use \`Artist - Title : Worship\` (example: \`Hillsong UNITED - Oceans (Where Feet May Fail) : Worship\`). Mainstream FM inspirational crossovers (e.g., \`Gary Valenciano - Take Me Out of the Dark\`, \`Lauren Daigle - You Say\`) stay in their regular \`<decade>, <tempo>\` or \`OPM, <decade>, <tempo>\` slot.
+${christmasRule}
 - **Fallback:** \`Artist - Title : Uncategorized\` if era/region cannot be determined cleanly
 
 Follow these formatting and matching rules strictly so YTM-Deck resolves studio masters cleanly:
@@ -209,6 +224,7 @@ Follow these formatting and matching rules strictly so YTM-Deck resolves studio 
 - **Clean artist naming:** Put the primary artist on the left of \` - \`; avoid extra \`feat.\` clutter unless needed to distinguish the track.
 - **Radio sequencing & zero duplicates:** Sequence the tracks like a real FM broadcast with smooth energy and tempo flow while obeying the artist repeat cap and no-back-to-back rule. Never duplicate tracks. If I ask to add more songs later (e.g., "add 50 more"), output only brand-new tracks that do not duplicate anything already listed above.
 - **Verify silently before outputting:** Plan, count, and verify every constraint (exact song count, language/era rules, artist repeat cap, no back-to-back artists, and valid category suffixes) internally before emitting any text. Never output draft/partial code blocks, numbered scratchpads, self-corrections, or commentary—emit ONLY the final requested fenced code block(s) once.`;
+}
 
 /**
  * Build an optional Step 3 instruction asking the AI to suggest a Playlist Title
@@ -254,7 +270,8 @@ export function buildAiPlaylistPrompt(ctx: AiPromptContext): string {
   const include = ctx.includeContext !== false;
   const summary = summarizeAiPromptContext(ctx);
   const metadataBullet = buildMetadataSuggestionBullet(ctx);
-  const promptCore = buildBasePrompt(brand);
+  const christmasSeason = isChristmasSeason(ctx.now);
+  const promptCore = buildBasePrompt(brand, christmasSeason);
   const basePrompt = metadataBullet
     ? `${promptCore}\n${metadataBullet}`
     : promptCore;

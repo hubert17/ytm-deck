@@ -126,9 +126,11 @@ pub enum TrackCategory {
         tempo: TempoGenre,
     },
     OpmRegional,
+    OpmChristmas,
     Japanese,
     Mandarin,
     Worship,
+    Christmas,
     Uncategorized,
 }
 
@@ -153,9 +155,11 @@ impl TrackCategory {
                 }
             }
             Self::OpmRegional => "OPM/Regional".to_string(),
+            Self::OpmChristmas => "OPM/Christmas".to_string(),
             Self::Japanese => "Japanese".to_string(),
             Self::Mandarin => "Mandarin".to_string(),
             Self::Worship => "Worship".to_string(),
+            Self::Christmas => "Christmas".to_string(),
             Self::Uncategorized => "Uncategorized".to_string(),
         }
     }
@@ -176,6 +180,9 @@ impl TrackCategory {
         if cleaned.eq_ignore_ascii_case("OPM/Regional") {
             return Some(Self::OpmRegional);
         }
+        if cleaned.eq_ignore_ascii_case("OPM/Christmas") {
+            return Some(Self::OpmChristmas);
+        }
         if cleaned.eq_ignore_ascii_case("Japanese") {
             return Some(Self::Japanese);
         }
@@ -184,6 +191,9 @@ impl TrackCategory {
         }
         if cleaned.eq_ignore_ascii_case("Worship") {
             return Some(Self::Worship);
+        }
+        if cleaned.eq_ignore_ascii_case("Christmas") {
+            return Some(Self::Christmas);
         }
         if cleaned.eq_ignore_ascii_case("Uncategorized") {
             return Some(Self::Uncategorized);
@@ -214,7 +224,7 @@ impl TrackCategory {
     }
 
     pub fn all_canonical_dirs() -> Vec<String> {
-        let mut dirs = Vec::with_capacity(61);
+        let mut dirs = Vec::with_capacity(63);
         for &opm in &[false, true] {
             for &decade in Decade::ALL {
                 for &tempo in TempoGenre::ALL {
@@ -223,9 +233,11 @@ impl TrackCategory {
             }
         }
         dirs.push(Self::OpmRegional.relative_dir());
+        dirs.push(Self::OpmChristmas.relative_dir());
         dirs.push(Self::Japanese.relative_dir());
         dirs.push(Self::Mandarin.relative_dir());
         dirs.push(Self::Worship.relative_dir());
+        dirs.push(Self::Christmas.relative_dir());
         dirs.push(Self::Uncategorized.relative_dir());
         dirs
     }
@@ -244,6 +256,8 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
     let mut mandarin = false;
     let mut korean = false;
     let mut worship = false;
+    let mut christmas = false;
+    let mut opm_christmas = false;
     let mut uncategorized = false;
     let mut decade: Option<Decade> = None;
     let mut tempo: Option<TempoGenre> = None;
@@ -289,6 +303,15 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
                 worship = true;
                 continue;
             }
+            "christmas" | "xmas" | "x-mas" | "holiday" | "holidays" | "yuletide" => {
+                christmas = true;
+                continue;
+            }
+            "opm/christmas" | "opm christmas" | "opm-christmas" | "pinoy christmas"
+            | "filipino christmas" | "pasko" | "pamasko" => {
+                opm_christmas = true;
+                continue;
+            }
             "uncategorized" => {
                 uncategorized = true;
                 continue;
@@ -316,6 +339,24 @@ pub fn parse_category_tokens(raw_tags: &str) -> Option<TrackCategory> {
         }
 
         return None;
+    }
+
+    if christmas || opm_christmas {
+        if uncategorized {
+            return None;
+        }
+        let is_opm_xmas = opm_christmas || opm || ph_regional;
+        if is_opm_xmas {
+            if japanese || mandarin || korean {
+                return None;
+            }
+            return Some(TrackCategory::OpmChristmas);
+        }
+        let east_asian_count = usize::from(japanese) + usize::from(mandarin) + usize::from(korean);
+        if regional_keyword || east_asian_count > 1 {
+            return None;
+        }
+        return Some(TrackCategory::Christmas);
     }
 
     if japanese
@@ -496,6 +537,11 @@ mod tests {
             TrackCategory::from_relative_dir("opm/regional"),
             Some(TrackCategory::OpmRegional)
         );
+        assert_eq!(TrackCategory::OpmChristmas.relative_dir(), "OPM/Christmas");
+        assert_eq!(
+            TrackCategory::from_relative_dir("opm/christmas"),
+            Some(TrackCategory::OpmChristmas)
+        );
         assert_eq!(TrackCategory::Japanese.relative_dir(), "Japanese");
         assert_eq!(TrackCategory::Mandarin.relative_dir(), "Mandarin");
         assert_eq!(TrackCategory::Worship.relative_dir(), "Worship");
@@ -503,8 +549,13 @@ mod tests {
             TrackCategory::from_relative_dir("worship"),
             Some(TrackCategory::Worship)
         );
+        assert_eq!(TrackCategory::Christmas.relative_dir(), "Christmas");
+        assert_eq!(
+            TrackCategory::from_relative_dir("christmas"),
+            Some(TrackCategory::Christmas)
+        );
         assert_eq!(TrackCategory::Uncategorized.relative_dir(), "Uncategorized");
-        assert_eq!(TrackCategory::all_canonical_dirs().len(), 61);
+        assert_eq!(TrackCategory::all_canonical_dirs().len(), 63);
     }
 
     #[test]
@@ -594,6 +645,47 @@ mod tests {
             assert_eq!(t, "CAIN - Egypt");
             assert_eq!(c, Some(TrackCategory::Worship));
         }
+
+        for tag in [
+            "Christmas",
+            "Xmas",
+            "X-Mas",
+            "Holiday",
+            "Holidays",
+            "Yuletide",
+            "Christmas, 1990s, upbeat",
+            "Worship, Christmas",
+            "Japanese, Christmas",
+            "Mandarin, Christmas",
+            "K-pop, Christmas",
+        ] {
+            let line = format!("Mariah Carey - All I Want for Christmas Is You : {tag}");
+            let (t, c) = parse_inline_category_suffix(&line);
+            assert_eq!(t, "Mariah Carey - All I Want for Christmas Is You");
+            assert_eq!(c, Some(TrackCategory::Christmas));
+        }
+
+        for tag in [
+            "OPM, Christmas",
+            "OPM/Christmas",
+            "OPM Christmas",
+            "OPM-Christmas",
+            "Pinoy Christmas",
+            "Filipino Christmas",
+            "Pasko",
+            "Pamasko",
+            "OPM, Xmas",
+            "OPM, Holiday",
+            "OPM, Christmas, 1990s, slow",
+            "OPM, Worship, Christmas",
+            "OPM, Regional, Christmas",
+            "Vispop, Christmas",
+        ] {
+            let line = format!("Jose Mari Chan - Christmas in Our Hearts : {tag}");
+            let (t, c) = parse_inline_category_suffix(&line);
+            assert_eq!(t, "Jose Mari Chan - Christmas in Our Hearts");
+            assert_eq!(c, Some(TrackCategory::OpmChristmas));
+        }
     }
 
     #[test]
@@ -633,6 +725,19 @@ mod tests {
         let (t9, c9) = parse_inline_category_suffix("Artist - Title : Japanese, Worship");
         assert_eq!(t9, "Artist - Title : Japanese, Worship");
         assert_eq!(c9, None);
+
+        for rejected in [
+            "Artist - Title : Uncategorized, Christmas",
+            "Artist - Title : OPM, Japanese, Christmas",
+            "Artist - Title : OPM, K-pop, Christmas",
+            "Artist - Title : Pasko, Japanese",
+            "Artist - Title : Japanese, Mandarin, Christmas",
+            "Artist - Title : Regional, Christmas",
+        ] {
+            let (t, c) = parse_inline_category_suffix(rejected);
+            assert_eq!(t, rejected);
+            assert_eq!(c, None);
+        }
     }
 
     #[test]

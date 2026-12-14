@@ -431,7 +431,7 @@ async function handleCopyAiPrompt() {
             class="w-full rounded-xl border border-[var(--input)] bg-[var(--card)] sm:bg-[var(--background)] px-3.5 py-2 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
             @change="gen.defaultCategory = ($event.target as HTMLSelectElement).value || null"
           >
-            <option value="">Auto (line tags / JP & Mandarin / Uncategorized)</option>
+            <option value="">Auto</option>
             <optgroup v-for="grp in CATEGORY_OPTION_GROUPS" :key="grp.group" :label="grp.group">
               <option v-for="opt in grp.options" :key="opt.value" :value="opt.value">
                 {{ opt.label }}

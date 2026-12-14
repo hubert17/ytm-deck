@@ -58,6 +58,13 @@ export const CATEGORY_OPTION_GROUPS: readonly CategoryOptionGroup[] = [
     ],
   },
   {
+    group: 'Seasonal / Christmas',
+    options: [
+      { value: 'Christmas', label: 'Christmas (International)' },
+      { value: 'OPM/Christmas', label: 'OPM · Christmas (Pasko)' },
+    ],
+  },
+  {
     group: 'Language & Other',
     options: [
       { value: 'Japanese', label: 'Japanese' },
@@ -177,6 +184,8 @@ export function parseCategoryTokens(rawTags: string): string | null {
   let mandarin = false;
   let korean = false;
   let worship = false;
+  let christmas = false;
+  let opmChristmas = false;
   let uncategorized = false;
   let decade: DecadeMeta | null = null;
   let tempo: TempoMeta | null = null;
@@ -256,6 +265,24 @@ export function parseCategoryTokens(rawTags: string): string | null {
       worship = true;
       continue;
     }
+    if (['christmas', 'xmas', 'x-mas', 'holiday', 'holidays', 'yuletide'].includes(lower)) {
+      christmas = true;
+      continue;
+    }
+    if (
+      [
+        'opm/christmas',
+        'opm christmas',
+        'opm-christmas',
+        'pinoy christmas',
+        'filipino christmas',
+        'pasko',
+        'pamasko',
+      ].includes(lower)
+    ) {
+      opmChristmas = true;
+      continue;
+    }
     if (lower === 'uncategorized') {
       uncategorized = true;
       continue;
@@ -284,6 +311,18 @@ export function parseCategoryTokens(rawTags: string): string | null {
     }
 
     return null;
+  }
+
+  if (christmas || opmChristmas) {
+    if (uncategorized) return null;
+    const isOpmXmas = opmChristmas || opm || phRegional;
+    if (isOpmXmas) {
+      if (japanese || mandarin || korean) return null;
+      return 'OPM/Christmas';
+    }
+    const eastAsianCount = Number(japanese) + Number(mandarin) + Number(korean);
+    if (regionalKeyword || eastAsianCount > 1) return null;
+    return 'Christmas';
   }
 
   if (
@@ -430,10 +469,17 @@ export function resolveEffectiveCategory(
 export function formatCategoryLabel(relDir: string | null | undefined): string {
   const norm = normalizeCanonicalCategory(relDir);
   if (!norm) return 'Uncategorized';
-  if (norm === 'Japanese' || norm === 'Mandarin' || norm === 'Worship' || norm === 'Uncategorized') {
+  if (
+    norm === 'Japanese' ||
+    norm === 'Mandarin' ||
+    norm === 'Worship' ||
+    norm === 'Christmas' ||
+    norm === 'Uncategorized'
+  ) {
     return norm;
   }
   if (norm === 'OPM/Regional') return 'OPM · Regional';
+  if (norm === 'OPM/Christmas') return 'OPM · Christmas';
   const parts = norm.split('/');
   const opm = parts[0] === 'OPM';
   const decade = opm ? parts[1] : parts[0];
