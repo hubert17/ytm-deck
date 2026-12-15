@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   getTransport,
   isTauriRuntime,
+  type AppendDownloadTracksRequest,
   type DownloadBatchSnapshot,
   type DownloadToolsStatus,
   type StartDownloadRequest,
@@ -22,6 +23,7 @@ export const useDownloadStore = defineStore('downloads', () => {
   let initialized = false;
   let unsubDownloads: (() => void) | null = null;
   let unsubTools: UnlistenFn | null = null;
+  const removedBatchIds = new Set<string>();
 
   const activeBatches = computed(() =>
     batches.value.filter((b) => b.status === 'preparingTools' || b.status === 'running')
@@ -30,14 +32,19 @@ export const useDownloadStore = defineStore('downloads', () => {
   const activeBatchCount = computed(() => activeBatches.value.length);
   const hasActiveDownloads = computed(() => activeBatchCount.value > 0);
   const finishedBatchCount = computed(() =>
-    batches.value.filter((b) => b.status !== 'preparingTools' && b.status !== 'running').length
+    batches.value.filter(
+      (b) => b.status !== 'preparingTools' && b.status !== 'running' && !b.autoResumeAt
+    ).length
   );
 
   function dismissRecentCompleted() {
     recentCompletedBatch.value = null;
   }
 
-  function upsertBatch(batch: DownloadBatchSnapshot) {
+  function upsertBatch(batch: DownloadBatchSnapshot, ignoreRemoved = true) {
+    if (ignoreRemoved && removedBatchIds.has(batch.id)) {
+      return;
+    }
     const idx = batches.value.findIndex((b) => b.id === batch.id);
     const prev = idx !== -1 ? batches.value[idx] : undefined;
     if (idx !== -1) {
@@ -105,7 +112,25 @@ export const useDownloadStore = defineStore('downloads', () => {
     actionError.value = null;
     try {
       const batch = await getTransport().startDownloadBatch(req);
-      upsertBatch(batch);
+      removedBatchIds.delete(batch.id);
+      upsertBatch(batch, false);
+      return batch;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      actionError.value = msg;
+      throw e;
+    }
+  }
+
+  async function appendTracks(
+    batchId: string,
+    request: AppendDownloadTracksRequest
+  ): Promise<DownloadBatchSnapshot> {
+    actionError.value = null;
+    try {
+      const batch = await getTransport().appendDownloadTracks(batchId, request);
+      removedBatchIds.delete(batch.id);
+      upsertBatch(batch, false);
       return batch;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -152,9 +177,36 @@ export const useDownloadStore = defineStore('downloads', () => {
     actionError.value = null;
     try {
       const batch = await getTransport().retryFailedDownloads(batchId);
-      upsertBatch(batch);
+      removedBatchIds.delete(batch.id);
+      upsertBatch(batch, false);
     } catch (e) {
       actionError.value = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function removeBatch(batchId: string) {
+    actionError.value = null;
+    removedBatchIds.add(batchId);
+    try {
+      batches.value = await getTransport().removeDownloadBatch(batchId);
+      if (recentCompletedBatch.value?.id === batchId) {
+        recentCompletedBatch.value = null;
+      }
+    } catch (e) {
+      removedBatchIds.delete(batchId);
+      actionError.value = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function cancelAutoResume(batchId: string): Promise<DownloadBatchSnapshot | null> {
+    actionError.value = null;
+    try {
+      const batch = await getTransport().cancelDownloadAutoResume(batchId);
+      upsertBatch(batch, false);
+      return batch;
+    } catch (e) {
+      actionError.value = e instanceof Error ? e.message : String(e);
+      return null;
     }
   }
 
@@ -216,9 +268,12 @@ export const useDownloadStore = defineStore('downloads', () => {
     installTools,
     checkToolUpdates,
     startBatch,
+    appendTracks,
     downloadExistingPlaylist,
     cancelBatch,
     retryFailed,
+    removeBatch,
+    cancelAutoResume,
     clearFinished,
   };
 });

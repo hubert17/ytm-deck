@@ -27,8 +27,8 @@ use crate::{
     spawn_resolve_job, spawn_resume_job, AppState,
 };
 use ytm_deck_core::models::{
-    AppSettings, DraftPlaylist, PlaylistPrivacy, PublishRequest, ResolveRequest,
-    StartDownloadRequest,
+    AppSettings, AppendDownloadTracksRequest, DraftPlaylist, PlaylistPrivacy, PublishRequest,
+    ResolveRequest, StartDownloadRequest,
 };
 use ytm_deck_core::{find_video_alternatives, resolve_single_line};
 
@@ -653,6 +653,14 @@ fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
         .route("/api/downloads/{batch_id}/cancel", post(api_cancel_download))
         .route("/api/downloads/{batch_id}/retry", post(api_retry_download))
         .route(
+            "/api/downloads/{batch_id}/append",
+            post(api_append_download_tracks),
+        )
+        .route(
+            "/api/downloads/{batch_id}/auto-resume/cancel",
+            post(api_cancel_download_auto_resume),
+        )
+        .route(
             "/api/downloads/{batch_id}/archive",
             get(api_download_batch_archive),
         )
@@ -660,6 +668,7 @@ fn build_router(app: AppHandle, dist_dir: Option<PathBuf>) -> Router {
             "/api/downloads/finished",
             delete(api_clear_finished_downloads),
         )
+        .route("/api/downloads/{batch_id}", delete(api_remove_download_batch))
         .route("/api/downloads/events", get(api_download_events))
         .route("/api/downloads/tools", get(api_download_tools_status))
         .fallback(get(spa_fallback))
@@ -1331,7 +1340,10 @@ async fn api_upload_cookies(
         &body.content,
         true,
     ) {
-        Ok(view) => Json(view).into_response(),
+        Ok(view) => {
+            app_state.downloader.resume_waiting_now();
+            Json(view).into_response()
+        }
         Err(err) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
     }
 }
@@ -1340,13 +1352,13 @@ async fn api_clear_cookies(State(st): State<WebRouterState>, headers: HeaderMap)
     if let Err(r) = require_auth(&st, &headers) {
         return r;
     }
-    let app_state = st.app.state::<AppState>();
-    let view = crate::clear_saved_cookies(
-        &app_state.storage,
-        &app_state.downloader.default_music_dir(),
-        true,
-    );
-    Json(view).into_response()
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "Clearing the cookie pool is only allowed from the desktop app."
+        })),
+    )
+        .into_response()
 }
 
 async fn api_clear_match_cache(State(st): State<WebRouterState>, headers: HeaderMap) -> Response {
@@ -1387,7 +1399,7 @@ async fn api_start_download(
         return r;
     }
     let app_state = st.app.state::<AppState>();
-    match app_state.downloader.start_batch(req, true) {
+    match app_state.downloader.start_batch(req, true).await {
         Ok(batch) => Json(batch).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -1461,7 +1473,7 @@ async fn api_start_playlist_download(
         default_category: None,
         tracks: crate::playlist_items_to_download_inputs(items),
     };
-    match app_state.downloader.start_batch(req, true) {
+    match app_state.downloader.start_batch(req, true).await {
         Ok(batch) => Json(batch).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -1506,6 +1518,75 @@ async fn api_retry_download(
             Json(serde_json::json!({ "error": err })),
         )
             .into_response(),
+    }
+}
+
+async fn api_append_download_tracks(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(batch_id): AxumPath<String>,
+    Json(body): Json<AppendDownloadTracksRequest>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match app_state
+        .downloader
+        .append_tracks_to_batch(&batch_id, body.tracks, body.default_category, true)
+        .await
+    {
+        Ok(batch) => Json(batch).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_cancel_download_auto_resume(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(batch_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match app_state.downloader.cancel_auto_resume(&batch_id) {
+        Ok(batch) => Json(batch).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_remove_download_batch(
+    State(st): State<WebRouterState>,
+    headers: HeaderMap,
+    AxumPath(batch_id): AxumPath<String>,
+    Query(q): Query<OwnerQuery>,
+) -> Response {
+    if let Err(r) = require_auth(&st, &headers) {
+        return r;
+    }
+    let app_state = st.app.state::<AppState>();
+    match app_state
+        .downloader
+        .remove_batch(&batch_id, q.owner.as_deref())
+    {
+        Ok(batches) => Json(batches).into_response(),
+        Err(err) => {
+            let status = if err.starts_with("Forbidden") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            (status, Json(serde_json::json!({ "error": err }))).into_response()
+        }
     }
 }
 

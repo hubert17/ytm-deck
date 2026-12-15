@@ -44,7 +44,17 @@ const clearing = ref(false);
 const errorMessage = ref<string | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 
-const hasSavedCookie = computed(() => Boolean(authStore.settingsView?.hasCookiesFile));
+const cookiePoolCount = computed(
+  () =>
+    authStore.settingsView?.cookiePoolCount ??
+    (authStore.settingsView?.hasCookiesFile ? 1 : 0)
+);
+const cookiePoolCaption = computed(() => {
+  const n = cookiePoolCount.value;
+  if (n === 0) return 'No cookies in pool';
+  return `${n} ${n === 1 ? 'cookie' : 'cookies'} in pool`;
+});
+const hasSavedCookie = computed(() => cookiePoolCount.value > 0);
 const canSubmit = computed(() => cookieText.value.trim().length > 0 && !submitting.value && !clearing.value);
 
 watch(
@@ -129,9 +139,14 @@ async function handleClearAndRetry() {
     @update:open="emit('update:open', $event)"
   >
     <div class="space-y-4 text-sm">
-      <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
-        YouTube temporarily paused downloads on the current session. Sign in to YouTube Music in a Private / Incognito tab with a fresh or spare Google account and upload its <code class="font-mono">cookies.txt</code> file to keep going longer.
-      </p>
+      <div class="space-y-1">
+        <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+          YouTube temporarily paused downloads on the current session. Sign in to YouTube Music in a Private / Incognito tab with a fresh or spare Google account and add its <code class="font-mono">cookies.txt</code> file to the pool to keep going longer.
+        </p>
+        <p class="text-[11px] font-medium text-[var(--muted-foreground)]">
+          {{ cookiePoolCaption }}
+        </p>
+      </div>
 
       <!-- Android / Desktop Switcher -->
       <div
@@ -353,15 +368,15 @@ async function handleClearAndRetry() {
           >
             {{
               submitting
-                ? 'Saving Cookie...'
+                ? 'Adding Cookie...'
                 : batchId
-                  ? 'Save Cookie & Retry Failed'
-                  : 'Save Cookie'
+                  ? 'Add Cookie & Retry Failed'
+                  : 'Add Cookie to Pool'
             }}
           </Button>
 
           <Button
-            v-if="hasSavedCookie"
+            v-if="isDesktopHostRef && hasSavedCookie"
             type="button"
             variant="ghost"
             size="sm"
@@ -372,10 +387,10 @@ async function handleClearAndRetry() {
             <Trash2 class="h-3.5 w-3.5" />
             {{
               clearing
-                ? 'Removing...'
+                ? 'Clearing...'
                 : batchId
-                  ? 'Remove Cookie & Retry Without Account'
-                  : 'Remove Saved Cookie'
+                  ? `Clear All Cookies (${cookiePoolCount}) & Retry`
+                  : `Clear All Cookies (${cookiePoolCount})`
             }}
           </Button>
         </div>

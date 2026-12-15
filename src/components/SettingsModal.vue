@@ -40,8 +40,17 @@ const verifyByDefault = ref(true);
 const useMatchCache = ref(true);
 const downloadBaseDir = ref('');
 const downloadConcurrency = ref(2);
-const downloadCookiesPath = ref('');
 const cookieGuideOpen = ref(false);
+const cookiePoolCount = computed(
+  () =>
+    authStore.settingsView?.cookiePoolCount ??
+    (authStore.settingsView?.hasCookiesFile ? 1 : 0)
+);
+const cookiePoolCaption = computed(() => {
+  const n = cookiePoolCount.value;
+  if (n === 0) return 'No cookies in pool';
+  return `${n} ${n === 1 ? 'cookie' : 'cookies'} in pool`;
+});
 const navidromeUrl = ref('');
 const navidromeUsername = ref('');
 const navidromePasswordInput = ref('');
@@ -58,7 +67,6 @@ watch(
     if (!view) return;
     downloadBaseDir.value = view.settings.downloadBaseDir ?? '';
     downloadConcurrency.value = view.settings.downloadConcurrency ?? 2;
-    downloadCookiesPath.value = view.settings.downloadCookiesPath ?? '';
     navidromeUrl.value = view.settings.navidromeUrl ?? '';
     navidromeUsername.value = view.settings.navidromeUsername ?? '';
   },
@@ -75,7 +83,6 @@ watch(
       useMatchCache.value = authStore.settingsView.settings.useMatchCache;
       downloadBaseDir.value = authStore.settingsView.settings.downloadBaseDir ?? '';
       downloadConcurrency.value = authStore.settingsView.settings.downloadConcurrency ?? 2;
-      downloadCookiesPath.value = authStore.settingsView.settings.downloadCookiesPath ?? '';
       navidromeUrl.value = authStore.settingsView.settings.navidromeUrl ?? '';
       navidromeUsername.value = authStore.settingsView.settings.navidromeUsername ?? '';
       navidromePasswordInput.value = '';
@@ -123,23 +130,24 @@ async function handleConcurrencyChange() {
   triggerFolderSaved();
 }
 
-async function persistCookiesPath(nextRaw: string) {
-  const normalized = nextRaw.trim() || null;
-  const current = authStore.settingsView?.settings.downloadCookiesPath?.trim() || null;
-  if (normalized === current) {
-    downloadCookiesPath.value = current ?? '';
-    return;
-  }
-  await authStore.patchSettings({ downloadCookiesPath: normalized });
-  downloadCookiesPath.value = normalized ?? '';
-  triggerFolderSaved();
-}
-
 async function handleBrowseCookies() {
   const chosen = await pickCookiesFile();
   if (chosen) {
-    downloadCookiesPath.value = chosen;
-    await persistCookiesPath(chosen);
+    try {
+      await authStore.addCookiesFromFile(chosen);
+      triggerFolderSaved();
+    } catch {
+      // authStore.error displays the validation error
+    }
+  }
+}
+
+async function handleClearCookiesPool() {
+  try {
+    await authStore.clearCookies();
+    triggerFolderSaved();
+  } catch {
+    // authStore.error displays any error
   }
 }
 
@@ -175,7 +183,6 @@ async function handleSaveSettings(clearNavidromePassword = false) {
       defaultPrivacy: current?.defaultPrivacy ?? 'public',
       downloadBaseDir: downloadBaseDir.value.trim() || null,
       downloadConcurrency: Math.min(8, Math.max(1, Number(downloadConcurrency.value) || 4)),
-      downloadCookiesPath: downloadCookiesPath.value.trim() || null,
       navidromeUrl: navidromeUrl.value.trim() || null,
       navidromeUsername: navidromeUsername.value.trim() || null,
     },
@@ -475,45 +482,30 @@ async function handleTestNavidromeScan() {
           </div>
         </div>
 
-        <!-- Optional Cookies File -->
-        <div class="space-y-1">
+        <!-- Optional Cookies Pool -->
+        <div class="space-y-1.5">
           <label class="text-xs text-[var(--muted-foreground)]">
-            Optional YouTube Cookies File (<code class="font-mono">cookies.txt</code>)
+            YouTube Cookies Pool (<code class="font-mono">cookies.txt</code>)
           </label>
-          <div v-if="isDesktopHostRef" class="flex flex-wrap items-center gap-1.5">
-            <input
-              v-model="downloadCookiesPath"
-              type="text"
-              placeholder="Optional — only needed for age-restricted or Premium tracks"
-              class="min-w-0 flex-1 rounded-lg border border-[var(--input)] bg-[var(--background)] px-3 py-1.5 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[var(--ring)]"
-              @blur="persistCookiesPath(downloadCookiesPath)"
-              @keydown.enter.prevent="persistCookiesPath(downloadCookiesPath)"
-            />
-            <Button variant="outline" size="sm" @click="handleBrowseCookies">
-              Browse
-            </Button>
-            <Button variant="outline" size="sm" @click="cookieGuideOpen = true">
-              <Cookie class="h-3.5 w-3.5" />
-              Upload / Guide
-            </Button>
-            <Button
-              v-if="downloadCookiesPath.trim()"
-              variant="ghost"
-              size="sm"
-              @click="
-                downloadCookiesPath = '';
-                void persistCookiesPath('');
-              "
-            >
-              Clear
-            </Button>
-          </div>
-          <div v-else class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
-            <span>{{ authStore.settingsView?.hasCookiesFile ? 'Configured on desktop host.' : 'Not configured on desktop host.' }}</span>
-            <Button variant="outline" size="sm" @click="cookieGuideOpen = true">
-              <Cookie class="h-3.5 w-3.5" />
-              Change Cookie
-            </Button>
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
+            <span>{{ cookiePoolCaption }}</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Button v-if="isDesktopHostRef" variant="outline" size="sm" @click="handleBrowseCookies">
+                Browse
+              </Button>
+              <Button variant="outline" size="sm" @click="cookieGuideOpen = true">
+                <Cookie class="h-3.5 w-3.5" />
+                {{ isDesktopHostRef ? 'Add / Guide' : 'Add Cookie' }}
+              </Button>
+              <Button
+                v-if="cookiePoolCount > 0"
+                variant="ghost"
+                size="sm"
+                @click="handleClearCookiesPool"
+              >
+                Clear
+              </Button>
+            </div>
           </div>
         </div>
 

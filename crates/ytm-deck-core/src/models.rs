@@ -565,6 +565,8 @@ pub struct PublicSettingsView {
     pub navidrome_configured: bool,
     #[serde(default)]
     pub has_plugin_access_token: bool,
+    #[serde(default)]
+    pub cookie_pool_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -606,6 +608,14 @@ pub struct StartDownloadRequest {
     pub replace_existing: bool,
     #[serde(default)]
     pub owner_username: Option<String>,
+    #[serde(default)]
+    pub default_category: Option<String>,
+    pub tracks: Vec<DownloadTrackInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppendDownloadTracksRequest {
     #[serde(default)]
     pub default_category: Option<String>,
     pub tracks: Vec<DownloadTrackInput>,
@@ -699,6 +709,10 @@ pub struct DownloadBatchSnapshot {
     pub error: Option<String>,
     #[serde(default)]
     pub rate_limited: bool,
+    #[serde(default)]
+    pub auto_resume_at: Option<String>,
+    #[serde(default)]
+    pub auto_resume_attempts: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

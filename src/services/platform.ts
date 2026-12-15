@@ -247,6 +247,7 @@ export interface PublicSettingsView {
   hasNavidromePassword?: boolean;
   navidromeConfigured?: boolean;
   hasPluginAccessToken?: boolean;
+  cookiePoolCount?: number;
 }
 
 export interface DownloadTrackInput {
@@ -273,6 +274,11 @@ export interface StartDownloadRequest {
   appendMode?: boolean;
   replaceExisting?: boolean;
   ownerUsername?: string | null;
+  defaultCategory?: string | null;
+  tracks: DownloadTrackInput[];
+}
+
+export interface AppendDownloadTracksRequest {
   defaultCategory?: string | null;
   tracks: DownloadTrackInput[];
 }
@@ -331,6 +337,8 @@ export interface DownloadBatchSnapshot {
   tracks: DownloadTrackState[];
   error: string | null;
   rateLimited?: boolean;
+  autoResumeAt?: string | null;
+  autoResumeAttempts?: number;
 }
 
 export interface ToolBinaryStatus {
@@ -396,6 +404,7 @@ export interface YtmDeckTransport {
   getSettings(): Promise<PublicSettingsView>;
   saveSettings(input: UpdateSettingsInput): Promise<PublicSettingsView>;
   uploadCookiesText(content: string): Promise<PublicSettingsView>;
+  addCookiesFromFile?(path: string): Promise<PublicSettingsView>;
   clearCookies(): Promise<PublicSettingsView>;
   clearMatchCache(): Promise<void>;
   getDownloadToolsStatus(): Promise<DownloadToolsStatus>;
@@ -412,8 +421,14 @@ export interface YtmDeckTransport {
     playlistTitle: string,
     targetDirOverride?: string | null
   ): Promise<DownloadBatchSnapshot>;
+  appendDownloadTracks(
+    batchId: string,
+    req: AppendDownloadTracksRequest
+  ): Promise<DownloadBatchSnapshot>;
   cancelDownloadBatch(batchId: string): Promise<DownloadBatchSnapshot>;
   retryFailedDownloads(batchId: string): Promise<DownloadBatchSnapshot>;
+  removeDownloadBatch(batchId: string): Promise<DownloadBatchSnapshot[]>;
+  cancelDownloadAutoResume(batchId: string): Promise<DownloadBatchSnapshot>;
   clearFinishedDownloads(): Promise<DownloadBatchSnapshot[]>;
   subscribeDownloads(onBatch: (batch: DownloadBatchSnapshot) => void): Promise<() => void>;
 }
@@ -588,6 +603,7 @@ const desktopTransport: YtmDeckTransport = {
       clearNavidromePassword: input.clearNavidromePassword ?? null,
     }),
   uploadCookiesText: (content) => invoke<PublicSettingsView>('upload_cookies_text_cmd', { content }),
+  addCookiesFromFile: (path) => invoke<PublicSettingsView>('add_cookies_from_file_cmd', { path }),
   clearCookies: () => invoke<PublicSettingsView>('clear_cookies_cmd'),
   clearMatchCache: () => invoke<void>('clear_match_cache_cmd'),
   getDownloadToolsStatus: () => invoke<DownloadToolsStatus>('get_download_tools_status_cmd'),
@@ -609,10 +625,16 @@ const desktopTransport: YtmDeckTransport = {
       playlistTitle,
       targetDirOverride: targetDirOverride ?? null,
     }),
+  appendDownloadTracks: (batchId, request) =>
+    invoke<DownloadBatchSnapshot>('append_download_tracks_cmd', { batchId, request }),
   cancelDownloadBatch: (batchId) =>
     invoke<DownloadBatchSnapshot>('cancel_download_batch_cmd', { batchId }),
   retryFailedDownloads: (batchId) =>
     invoke<DownloadBatchSnapshot>('retry_failed_downloads_cmd', { batchId }),
+  removeDownloadBatch: (batchId) =>
+    invoke<DownloadBatchSnapshot[]>('remove_download_batch_cmd', { batchId }),
+  cancelDownloadAutoResume: (batchId) =>
+    invoke<DownloadBatchSnapshot>('cancel_download_auto_resume_cmd', { batchId }),
   clearFinishedDownloads: () =>
     invoke<DownloadBatchSnapshot[]>('clear_finished_downloads_cmd'),
   subscribeDownloads: async (onBatch) => {

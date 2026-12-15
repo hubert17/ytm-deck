@@ -10,16 +10,18 @@ use uuid::Uuid;
 
 use ytm_deck_core::innertube::InnerTubeClient;
 use ytm_deck_core::models::{
-    AppSettings, DownloadBatchSnapshot, DownloadToolsStatus, DownloadTrackInput, DraftPlaylist,
-    ExistingLibraryPlaylistCheck, GoogleAuthStatus, JobEvent, PlaylistPrivacy, PublicSettingsView,
-    PublishRequest, QuotaSnapshot, ResolveRequest, ResolvedTrackRow, RunHistoryEntry,
-    StartDownloadRequest, TrackCandidate, YouTubePlaylistItemSummary, YouTubePlaylistSummary,
+    AppSettings, AppendDownloadTracksRequest, DownloadBatchSnapshot, DownloadToolsStatus,
+    DownloadTrackInput, DraftPlaylist, ExistingLibraryPlaylistCheck, GoogleAuthStatus, JobEvent,
+    PlaylistPrivacy, PublicSettingsView, PublishRequest, QuotaSnapshot, ResolveRequest,
+    ResolvedTrackRow, RunHistoryEntry, StartDownloadRequest, TrackCandidate,
+    YouTubePlaylistItemSummary, YouTubePlaylistSummary,
 };
 use ytm_deck_core::storage::{default_music_download_dir_fallback, now_epoch_secs, AppStorage};
 use ytm_deck_core::youtube_api::{
     build_authorization_url, generate_pkce_pair, YouTubeApiClient,
 };
 
+mod cookie_pool;
 mod download_tools;
 mod downloader;
 mod tray;
@@ -93,6 +95,7 @@ pub(crate) fn build_public_settings_view(
     default_music_dir: &Path,
     mask_host_paths: bool,
 ) -> PublicSettingsView {
+    cookie_pool::migrate_legacy_if_needed(storage);
     let mut settings = storage.load_settings();
     settings.download_concurrency = settings.download_concurrency.clamp(1, 8);
     let resolved_download_base_dir = settings
@@ -102,11 +105,8 @@ pub(crate) fn build_public_settings_view(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| default_music_dir.to_string_lossy().to_string());
-    let has_cookies_file = settings
-        .download_cookies_path
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
+    let cookie_pool_count = cookie_pool::count(storage.dir());
+    let has_cookies_file = cookie_pool_count > 0;
     if mask_host_paths {
         settings.download_cookies_path = None;
     }
@@ -154,6 +154,7 @@ pub(crate) fn build_public_settings_view(
         has_navidrome_password,
         navidrome_configured,
         has_plugin_access_token,
+        cookie_pool_count,
     }
 }
 
@@ -825,90 +826,19 @@ async fn pick_cookies_file_cmd(app: AppHandle) -> Result<Option<String>, String>
         .map_err(|_| "File dialog was closed unexpectedly.".to_string())
 }
 
-const MAX_COOKIES_FILE_BYTES: usize = 2 * 1024 * 1024;
-const COOKIES_FILENAME: &str = "youtube-cookies.txt";
-
 pub(crate) fn validate_and_save_cookies_text(
     storage: &AppStorage,
     default_music_dir: &Path,
     raw_text: &str,
     mask_host_paths: bool,
 ) -> Result<PublicSettingsView, String> {
-    if raw_text.len() > MAX_COOKIES_FILE_BYTES {
-        return Err("Cookies file is too large (max 2 MB).".to_string());
-    }
-
-    let cleaned = raw_text
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-
-    let mut has_youtube_cookie = false;
-    for raw_line in cleaned.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let is_http_only = line.starts_with("#HttpOnly_");
-        if line.starts_with('#') && !is_http_only {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 7 {
-            continue;
-        }
-        let domain = fields[0]
-            .trim()
-            .strip_prefix("#HttpOnly_")
-            .unwrap_or(fields[0].trim())
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
-        if domain == "youtube.com"
-            || domain.ends_with(".youtube.com")
-            || domain == "google.com"
-            || domain.ends_with(".google.com")
-        {
-            has_youtube_cookie = true;
-            break;
-        }
-    }
-
-    if !has_youtube_cookie {
-        return Err(
-            "This doesn't look like a valid YouTube cookies.txt file. Make sure you exported cookies while signed in to music.youtube.com using Get cookies.txt LOCALLY."
-                .to_string(),
-        );
-    }
-
-    let final_text = if cleaned.lstrip_matches_netscape_header() {
-        cleaned
-    } else {
-        format!("# Netscape HTTP Cookie File\n{cleaned}")
-    };
-
-    let dir = storage.dir();
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Failed creating app config directory: {e}"))?;
-    let target_path = dir.join(COOKIES_FILENAME);
-    let tmp_path = dir.join(format!("{COOKIES_FILENAME}.{}.tmp", Uuid::new_v4()));
-    std::fs::write(&tmp_path, final_text.as_bytes())
-        .map_err(|e| format!("Failed writing cookies file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Failed setting cookies file permissions: {e}"))?;
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Failed saving cookies file: {e}"));
-    }
+    cookie_pool::add_text(storage.dir(), raw_text)?;
 
     let mut settings = storage.load_settings();
-    settings.download_cookies_path = Some(target_path.to_string_lossy().to_string());
-    storage
-        .save_settings(&settings)
-        .map_err(|e| format!("Failed saving settings: {e}"))?;
+    if settings.download_cookies_path.is_some() {
+        settings.download_cookies_path = None;
+        let _ = storage.save_settings(&settings);
+    }
 
     Ok(build_public_settings_view(
         storage,
@@ -917,30 +847,17 @@ pub(crate) fn validate_and_save_cookies_text(
     ))
 }
 
-trait NetscapeHeaderCheck {
-    fn lstrip_matches_netscape_header(&self) -> bool;
-}
-
-impl NetscapeHeaderCheck for str {
-    fn lstrip_matches_netscape_header(&self) -> bool {
-        let trimmed = self.trim_start();
-        trimmed.starts_with("# Netscape HTTP Cookie File")
-            || trimmed.starts_with("# HTTP Cookie File")
-    }
-}
-
 pub(crate) fn clear_saved_cookies(
     storage: &AppStorage,
     default_music_dir: &Path,
     mask_host_paths: bool,
 ) -> PublicSettingsView {
-    let target_path = storage.dir().join(COOKIES_FILENAME);
-    if target_path.is_file() {
-        let _ = std::fs::remove_file(&target_path);
-    }
+    cookie_pool::clear(storage.dir());
     let mut settings = storage.load_settings();
-    settings.download_cookies_path = None;
-    let _ = storage.save_settings(&settings);
+    if settings.download_cookies_path.is_some() {
+        settings.download_cookies_path = None;
+        let _ = storage.save_settings(&settings);
+    }
     build_public_settings_view(storage, default_music_dir, mask_host_paths)
 }
 
@@ -950,12 +867,34 @@ fn upload_cookies_text_cmd(
     content: String,
 ) -> Result<PublicSettingsView, String> {
     let state = app.state::<AppState>();
-    validate_and_save_cookies_text(
+    let view = validate_and_save_cookies_text(
         &state.storage,
         &state.downloader.default_music_dir(),
         &content,
         false,
-    )
+    )?;
+    state.downloader.resume_waiting_now();
+    Ok(view)
+}
+
+#[tauri::command]
+fn add_cookies_from_file_cmd(
+    app: AppHandle,
+    path: String,
+) -> Result<PublicSettingsView, String> {
+    let state = app.state::<AppState>();
+    cookie_pool::add_from_file(state.storage.dir(), Path::new(path.trim()))?;
+    let mut settings = state.storage.load_settings();
+    if settings.download_cookies_path.is_some() {
+        settings.download_cookies_path = None;
+        let _ = state.storage.save_settings(&settings);
+    }
+    state.downloader.resume_waiting_now();
+    Ok(build_public_settings_view(
+        &state.storage,
+        &state.downloader.default_music_dir(),
+        false,
+    ))
 }
 
 #[tauri::command]
@@ -996,11 +935,11 @@ fn check_existing_library_playlist_cmd(
 }
 
 #[tauri::command]
-fn start_download_batch_cmd(
+async fn start_download_batch_cmd(
     state: tauri::State<'_, AppState>,
     request: StartDownloadRequest,
 ) -> Result<DownloadBatchSnapshot, String> {
-    state.downloader.start_batch(request, false)
+    state.downloader.start_batch(request, false).await
 }
 
 #[tauri::command]
@@ -1021,7 +960,19 @@ async fn start_playlist_download_cmd(
         default_category: None,
         tracks,
     };
-    state.downloader.start_batch(req, false)
+    state.downloader.start_batch(req, false).await
+}
+
+#[tauri::command]
+async fn append_download_tracks_cmd(
+    state: tauri::State<'_, AppState>,
+    batch_id: String,
+    request: AppendDownloadTracksRequest,
+) -> Result<DownloadBatchSnapshot, String> {
+    state
+        .downloader
+        .append_tracks_to_batch(&batch_id, request.tracks, request.default_category, false)
+        .await
 }
 
 #[tauri::command]
@@ -1038,6 +989,22 @@ fn retry_failed_downloads_cmd(
     batch_id: String,
 ) -> Result<DownloadBatchSnapshot, String> {
     state.downloader.retry_failed_batch(&batch_id, false)
+}
+
+#[tauri::command]
+fn remove_download_batch_cmd(
+    state: tauri::State<'_, AppState>,
+    batch_id: String,
+) -> Result<Vec<DownloadBatchSnapshot>, String> {
+    state.downloader.remove_batch(&batch_id, None)
+}
+
+#[tauri::command]
+fn cancel_download_auto_resume_cmd(
+    state: tauri::State<'_, AppState>,
+    batch_id: String,
+) -> Result<DownloadBatchSnapshot, String> {
+    state.downloader.cancel_auto_resume(&batch_id)
 }
 
 #[tauri::command]
@@ -1170,6 +1137,7 @@ pub fn run() {
         download_tools.clone(),
         default_music_download_dir_fallback(),
     ));
+    DownloadManager::attach_self(&downloader);
 
     let app_state = AppState {
         storage,
@@ -1205,6 +1173,7 @@ pub fn run() {
             state.downloader.set_on_update(move |batch| {
                 let _ = handle_for_dl.emit("download-updated", &batch);
             });
+            state.downloader.reschedule_pending_auto_resumes();
 
             let handle_for_change = app_handle.clone();
             state.tunnel.set_on_change(move || {
@@ -1279,14 +1248,18 @@ pub fn run() {
             pick_download_folder_cmd,
             pick_cookies_file_cmd,
             upload_cookies_text_cmd,
+            add_cookies_from_file_cmd,
             clear_cookies_cmd,
             reveal_download_folder_cmd,
             list_downloads_cmd,
             check_existing_library_playlist_cmd,
             start_download_batch_cmd,
             start_playlist_download_cmd,
+            append_download_tracks_cmd,
             cancel_download_batch_cmd,
             retry_failed_downloads_cmd,
+            remove_download_batch_cmd,
+            cancel_download_auto_resume_cmd,
             clear_finished_downloads_cmd
         ])
         .build(tauri::generate_context!())
@@ -1335,8 +1308,15 @@ mod tests {
         let sample = "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1893456000\tHSID\tabcdef123\n";
         let view = validate_and_save_cookies_text(&storage, &music_dir, sample, true).unwrap();
         assert!(view.has_cookies_file);
+        assert_eq!(view.cookie_pool_count, 1);
         assert_eq!(view.settings.download_cookies_path, None);
-        let saved_file = dir.join("youtube-cookies.txt");
+        let cookies_dir = dir.join("cookies");
+        let saved_file = std::fs::read_dir(&cookies_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("txt"))
+            .expect("cookie file in pool dir");
         assert!(saved_file.is_file());
         let saved_contents = std::fs::read_to_string(&saved_file).unwrap();
         assert!(saved_contents.starts_with("# Netscape HTTP Cookie File\n"));
@@ -1344,6 +1324,7 @@ mod tests {
 
         let cleared = clear_saved_cookies(&storage, &music_dir, true);
         assert!(!cleared.has_cookies_file);
+        assert_eq!(cleared.cookie_pool_count, 0);
         assert!(!saved_file.exists());
 
         let _ = std::fs::remove_dir_all(&dir);

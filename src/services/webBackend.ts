@@ -1,6 +1,7 @@
 import { ref } from 'vue';
 import { pluginUsername } from '../utils/clientContext.ts';
 import type {
+  AppendDownloadTracksRequest,
   DownloadBatchSnapshot,
   DownloadToolsStatus,
   DraftPlaylist,
@@ -315,6 +316,11 @@ export const webTransport: YtmDeckTransport = {
       method: 'POST',
       body: JSON.stringify({ playlistTitle }),
     }),
+  appendDownloadTracks: (batchId, req: AppendDownloadTracksRequest) =>
+    apiJson<DownloadBatchSnapshot>(`/api/downloads/${encodeURIComponent(batchId)}/append`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
   cancelDownloadBatch: (batchId) =>
     apiJson<DownloadBatchSnapshot>(`/api/downloads/${encodeURIComponent(batchId)}/cancel`, {
       method: 'POST',
@@ -323,6 +329,15 @@ export const webTransport: YtmDeckTransport = {
     apiJson<DownloadBatchSnapshot>(`/api/downloads/${encodeURIComponent(batchId)}/retry`, {
       method: 'POST',
     }),
+  removeDownloadBatch: (batchId) =>
+    apiJson<DownloadBatchSnapshot[]>(`/api/downloads/${encodeURIComponent(batchId)}${ownerQs()}`, {
+      method: 'DELETE',
+    }),
+  cancelDownloadAutoResume: (batchId) =>
+    apiJson<DownloadBatchSnapshot>(
+      `/api/downloads/${encodeURIComponent(batchId)}/auto-resume/cancel`,
+      { method: 'POST' }
+    ),
   clearFinishedDownloads: () =>
     apiJson<DownloadBatchSnapshot[]>(`/api/downloads/finished${ownerQs()}`, { method: 'DELETE' }),
   subscribeDownloads: async (onBatch) => {

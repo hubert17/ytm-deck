@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -34,6 +34,7 @@ import {
 } from '@/services/platform.ts';
 import { isPoordooytifyPlugin } from '@/utils/clientContext.ts';
 import { formatCategoryLabel } from '@/utils/categories.ts';
+import { useConfirmAction } from '@/utils/useTransientFlag.ts';
 
 const emit = defineEmits<{
   (e: 'navigateGenerator'): void;
@@ -45,6 +46,58 @@ const expandedBatches = ref<Record<string, boolean>>({});
 const batchFilter = ref<Record<string, 'all' | 'active' | 'failed' | 'done'>>({});
 const cookieModalOpen = ref(false);
 const cookieModalBatchId = ref<string | null>(null);
+const nowMs = ref(Date.now());
+let nowTimer: ReturnType<typeof setInterval> | null = null;
+const { confirmingKey, requestOrConfirm } = useConfirmAction(3000);
+
+onMounted(() => {
+  nowTimer = setInterval(() => {
+    nowMs.value = Date.now();
+  }, 30_000);
+});
+
+onBeforeUnmount(() => {
+  if (nowTimer !== null) {
+    clearInterval(nowTimer);
+    nowTimer = null;
+  }
+});
+
+function isBatchActive(batch: DownloadBatchSnapshot): boolean {
+  return batch.status === 'preparingTools' || batch.status === 'running';
+}
+
+function isWaitingAutoResume(batch: DownloadBatchSnapshot): boolean {
+  return !isBatchActive(batch) && Boolean(batch.autoResumeAt) && batch.failedCount > 0;
+}
+
+function formatAutoResumeText(iso: string): string {
+  const targetMs = Date.parse(iso);
+  if (!Number.isFinite(targetMs)) return 'Auto-resuming soon';
+  const timeStr = new Date(targetMs).toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  const diffMs = targetMs - nowMs.value;
+  if (diffMs <= 0) {
+    return `Auto-resuming at ${timeStr} · any moment now`;
+  }
+  const mins = Math.ceil(diffMs / 60_000);
+  if (mins <= 1) {
+    return `Auto-resuming at ${timeStr} · in <1 min`;
+  }
+  return `Auto-resuming at ${timeStr} · in ${mins} min`;
+}
+
+function handleRemoveBatch(batch: DownloadBatchSnapshot) {
+  if (batch.status === 'completed') {
+    void downloadStore.removeBatch(batch.id);
+    return;
+  }
+  requestOrConfirm(`remove-${batch.id}`, () => {
+    void downloadStore.removeBatch(batch.id);
+  });
+}
 
 const currentConcurrency = computed(() => authStore.settingsView?.settings.downloadConcurrency ?? 2);
 
@@ -413,57 +466,83 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
               </div>
             </div>
 
-            <div class="hidden sm:flex items-center gap-2 shrink-0">
+            <div class="flex items-start gap-2 shrink-0">
+              <div class="hidden sm:flex items-center gap-2">
+                <Button
+                  v-if="isDesktopHostRef"
+                  variant="outline"
+                  size="sm"
+                  @click="openFolder(batch.targetDir)"
+                >
+                  <FolderOpen class="h-3.5 w-3.5" />
+                  Open Folder
+                </Button>
+                <Button
+                  v-if="batch.status === 'preparingTools' || batch.status === 'running'"
+                  variant="danger"
+                  size="sm"
+                  @click="downloadStore.cancelBatch(batch.id)"
+                >
+                  <X class="h-3.5 w-3.5" />
+                  Cancel
+                </Button>
+                <Button
+                  v-else-if="batch.failedCount > 0 || batch.status === 'canceled'"
+                  variant="secondary"
+                  size="sm"
+                  @click="downloadStore.retryFailed(batch.id)"
+                >
+                  <RotateCcw class="h-3.5 w-3.5" />
+                  Retry Failed
+                </Button>
+                <Button variant="ghost" size="sm" @click="toggleExpand(batch)">
+                  <ChevronDown v-if="isExpanded(batch)" class="h-3.5 w-3.5" />
+                  <ChevronRight v-else class="h-3.5 w-3.5" />
+                  Tracks ({{ batch.tracks.length }})
+                </Button>
+              </div>
+
               <Button
-                v-if="isDesktopHostRef"
-                variant="outline"
-                size="sm"
-                @click="openFolder(batch.targetDir)"
-              >
-                <FolderOpen class="h-3.5 w-3.5" />
-                Open Folder
-              </Button>
-              <Button
-                v-if="batch.status === 'preparingTools' || batch.status === 'running'"
+                v-if="confirmingKey === `remove-${batch.id}`"
                 variant="danger"
                 size="sm"
-                @click="downloadStore.cancelBatch(batch.id)"
+                class="h-7 px-2 text-xs"
+                @click="handleRemoveBatch(batch)"
               >
-                <X class="h-3.5 w-3.5" />
-                Cancel
+                Remove?
               </Button>
               <Button
-                v-else-if="batch.failedCount > 0 || batch.status === 'canceled'"
-                variant="secondary"
-                size="sm"
-                @click="downloadStore.retryFailed(batch.id)"
+                v-else
+                variant="ghost"
+                size="icon"
+                class="h-7 w-7 text-[var(--muted-foreground)] hover:text-red-600 dark:hover:text-red-400"
+                aria-label="Remove from queue"
+                title="Remove from queue"
+                @click="handleRemoveBatch(batch)"
               >
-                <RotateCcw class="h-3.5 w-3.5" />
-                Retry Failed
-              </Button>
-              <Button variant="ghost" size="sm" @click="toggleExpand(batch)">
-                <ChevronDown v-if="isExpanded(batch)" class="h-3.5 w-3.5" />
-                <ChevronRight v-else class="h-3.5 w-3.5" />
-                Tracks ({{ batch.tracks.length }})
+                <X class="h-4 w-4" />
               </Button>
             </div>
           </div>
 
           <!-- Row 2: Fixed Status + Counts -->
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <Badge :tone="batchBadgeTone(batch.status)" class="shrink-0">
+            <Badge
+              :tone="isWaitingAutoResume(batch) ? 'warning' : batchBadgeTone(batch.status)"
+              class="shrink-0"
+            >
               <Loader2
                 v-if="batch.status === 'preparingTools' || batch.status === 'running'"
                 class="h-3 w-3 animate-spin"
               />
               <CheckCircle2 v-else-if="batch.status === 'completed'" class="h-3 w-3" />
               <AlertTriangle
-                v-else-if="batch.status === 'completedWithErrors' || batch.status === 'canceled'"
+                v-else-if="isWaitingAutoResume(batch) || batch.status === 'completedWithErrors' || batch.status === 'canceled'"
                 class="h-3 w-3"
               />
               <XCircle v-else class="h-3 w-3" />
               <span>
-                {{ batchStatusLabel(batch.status) }}<template v-if="activeTrackCount(batch) > 0"> ({{ activeTrackCount(batch) }})</template>
+                {{ isWaitingAutoResume(batch) ? 'Paused · auto-resume' : batchStatusLabel(batch.status) }}<template v-if="activeTrackCount(batch) > 0"> ({{ activeTrackCount(batch) }})</template>
               </span>
             </Badge>
 
@@ -551,20 +630,48 @@ function handleDownloadZip(batch: DownloadBatchSnapshot) {
                 <div class="font-semibold text-amber-800 dark:text-amber-200">
                   YouTube temporarily paused downloads
                 </div>
+                <p
+                  v-if="batch.autoResumeAt"
+                  class="font-medium text-amber-800 dark:text-amber-200"
+                >
+                  {{ formatAutoResumeText(batch.autoResumeAt) }}
+                </p>
                 <p class="text-[var(--muted-foreground)] leading-relaxed">
-                  Switch to a fresh YouTube cookie to continue right away, or wait ~30–60 minutes and tap Retry Failed.
+                  {{
+                    batch.autoResumeAt
+                      ? 'Add a fresh YouTube cookie to continue immediately, or let it resume automatically.'
+                      : 'Add a fresh YouTube cookie to continue right away, or tap Resume Now.'
+                  }}
                 </p>
               </div>
             </div>
-            <Button
-              variant="outline"
-              size="sm"
-              class="w-full sm:w-auto shrink-0 border-amber-500/40 bg-[var(--card)] text-amber-800 hover:bg-amber-500/15 dark:text-amber-200"
-              @click="openChangeCookieModal(batch.id)"
-            >
-              <Cookie class="h-3.5 w-3.5" />
-              Change Cookie
-            </Button>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                variant="secondary"
+                size="sm"
+                @click="downloadStore.retryFailed(batch.id)"
+              >
+                <RotateCcw class="h-3.5 w-3.5" />
+                Resume Now
+              </Button>
+              <Button
+                v-if="batch.autoResumeAt"
+                variant="ghost"
+                size="sm"
+                @click="downloadStore.cancelAutoResume(batch.id)"
+              >
+                Cancel Auto-resume
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                class="border-amber-500/40 bg-[var(--card)] text-amber-800 hover:bg-amber-500/15 dark:text-amber-200"
+                @click="openChangeCookieModal(batch.id)"
+              >
+                <Cookie class="h-3.5 w-3.5" />
+                Change Cookie
+              </Button>
+            </div>
           </div>
 
           <div

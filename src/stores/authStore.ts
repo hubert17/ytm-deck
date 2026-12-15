@@ -155,6 +155,26 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  async function addCookiesFromFile(path: string): Promise<PublicSettingsView> {
+    const fn = getTransport().addCookiesFromFile;
+    if (!fn) {
+      throw new Error('Adding cookie files by path is only available on the desktop host.');
+    }
+    loading.value = true;
+    error.value = null;
+    try {
+      const view = await fn(path);
+      settingsView.value = view;
+      return view;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      error.value = msg;
+      throw e;
+    } finally {
+      loading.value = false;
+    }
+  }
+
   async function clearCookies(): Promise<PublicSettingsView> {
     loading.value = true;
     error.value = null;
@@ -205,6 +225,7 @@ export const useAuthStore = defineStore('auth', () => {
     disconnectGoogle,
     clearMatchCache,
     uploadCookiesText,
+    addCookiesFromFile,
     clearCookies,
   };
 });

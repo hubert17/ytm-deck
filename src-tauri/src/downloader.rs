@@ -1,3 +1,4 @@
+use crate::cookie_pool::{self, PoolAcquireResult};
 use crate::download_tools::{DownloadToolsManager, ResolvedToolPaths};
 use chrono::Utc;
 use lofty::config::{ParseOptions, WriteOptions};
@@ -9,8 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tauri::async_runtime::JoinHandle;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch, Semaphore};
@@ -51,7 +53,105 @@ fn find_active_batch_for_playlist<'a>(
     })
 }
 
+pub const AUTO_RESUME_DELAY_SECONDS: i64 = 90 * 60;
+const MAX_ZERO_PROGRESS_AUTO_RESUMES: u32 = 12;
+
+fn abort_resume_timer(
+    resume_timers: &Mutex<HashMap<String, JoinHandle<()>>>,
+    batch_id: &str,
+) {
+    if let Some(handle) = lock_unpoisoned(resume_timers).remove(batch_id) {
+        handle.abort();
+    }
+}
+
+fn schedule_auto_resume(
+    manager_weak: &Weak<DownloadManager>,
+    resume_timers: &Mutex<HashMap<String, JoinHandle<()>>>,
+    batch_id: String,
+    delay: Duration,
+) {
+    abort_resume_timer(resume_timers, &batch_id);
+    let weak = manager_weak.clone();
+    let bid = batch_id.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if let Some(mgr) = weak.upgrade() {
+            lock_unpoisoned(&mgr.resume_timers).remove(&bid);
+            let _ = mgr.retry_failed_batch_inner(&bid, false, false);
+        }
+    });
+    lock_unpoisoned(resume_timers).insert(batch_id, handle);
+}
+
+pub(crate) fn compute_auto_resume_delay(
+    has_ready_cookie: bool,
+    next_ready_at: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+) -> Duration {
+    if has_ready_cookie {
+        return Duration::from_secs(5);
+    }
+    if let Some(ready) = next_ready_at {
+        let secs = (ready - now).num_seconds().clamp(5, AUTO_RESUME_DELAY_SECONDS);
+        return Duration::from_secs(secs as u64);
+    }
+    Duration::from_secs(AUTO_RESUME_DELAY_SECONDS as u64)
+}
+
+pub(crate) fn merge_append_tracks(
+    existing: &mut Vec<DownloadTrackState>,
+    incoming: Vec<DownloadTrackInput>,
+) -> Vec<usize> {
+    let mut seen_ids = HashSet::new();
+    let mut indices_to_run = Vec::new();
+    for t in incoming {
+        let vid = t.video_id.trim().to_string();
+        if vid.is_empty() || !seen_ids.insert(vid.clone()) {
+            continue;
+        }
+        if let Some((idx, slot)) = existing
+            .iter_mut()
+            .enumerate()
+            .find(|(_, tr)| tr.video_id.trim() == vid)
+        {
+            if slot.status.is_terminal_success() {
+                continue;
+            }
+            if slot.status.is_retryable() {
+                slot.status = DownloadTrackStatus::Queued;
+                slot.percent = 0.0;
+                slot.speed = None;
+                slot.eta = None;
+                slot.error = None;
+                indices_to_run.push(idx);
+            }
+        } else {
+            let idx = existing.len();
+            existing.push(DownloadTrackState {
+                video_id: vid,
+                title: t.title,
+                artist: t.artist,
+                album: t.album,
+                duration_sec: t.duration_sec,
+                filename: String::new(),
+                status: DownloadTrackStatus::Queued,
+                percent: 0.0,
+                speed: None,
+                eta: None,
+                error: None,
+                category: t.category,
+                promoted_from: None,
+                music_video_type: t.music_video_type,
+            });
+            indices_to_run.push(idx);
+        }
+    }
+    indices_to_run
+}
+
 pub struct DownloadManager {
+    self_ref: OnceLock<Weak<DownloadManager>>,
     storage: AppStorage,
     tools: Arc<DownloadToolsManager>,
     default_music_dir: Arc<Mutex<PathBuf>>,
@@ -60,6 +160,9 @@ pub struct DownloadManager {
     active_pids: Arc<Mutex<HashSet<u32>>>,
     library_lock: Arc<Mutex<()>>,
     in_flight_paths: Arc<Mutex<HashSet<String>>>,
+    pending_appends: Arc<Mutex<HashMap<String, Vec<usize>>>>,
+    accepting_appends: Arc<Mutex<HashSet<String>>>,
+    resume_timers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     tx: broadcast::Sender<DownloadBatchSnapshot>,
     on_update: Arc<Mutex<Option<DownloadUpdateCallback>>>,
 }
@@ -70,6 +173,7 @@ impl DownloadManager {
         tools: Arc<DownloadToolsManager>,
         default_music_dir: PathBuf,
     ) -> Self {
+        cookie_pool::migrate_legacy_if_needed(&storage);
         let mut loaded = storage.load_download_batches();
         let mut modified = false;
         let now = Utc::now().to_rfc3339();
@@ -98,6 +202,7 @@ impl DownloadManager {
 
         let (tx, _) = broadcast::channel(256);
         Self {
+            self_ref: OnceLock::new(),
             storage,
             tools,
             default_music_dir: Arc::new(Mutex::new(default_music_dir)),
@@ -106,9 +211,20 @@ impl DownloadManager {
             active_pids: Arc::new(Mutex::new(HashSet::new())),
             library_lock: Arc::new(Mutex::new(())),
             in_flight_paths: Arc::new(Mutex::new(HashSet::new())),
+            pending_appends: Arc::new(Mutex::new(HashMap::new())),
+            accepting_appends: Arc::new(Mutex::new(HashSet::new())),
+            resume_timers: Arc::new(Mutex::new(HashMap::new())),
             tx,
             on_update: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn attach_self(this: &Arc<Self>) {
+        let _ = this.self_ref.set(Arc::downgrade(this));
+    }
+
+    fn manager_weak(&self) -> Weak<DownloadManager> {
+        self.self_ref.get().cloned().unwrap_or_default()
     }
 
     pub fn set_default_music_dir(&self, dir: PathBuf) {
@@ -194,11 +310,12 @@ impl DownloadManager {
         Ok((batch.playlist_name, m3u8_path, base_dir))
     }
 
-    pub fn start_batch(
+    pub async fn start_batch(
         &self,
         req: StartDownloadRequest,
         confined_to_base: bool,
     ) -> Result<DownloadBatchSnapshot, String> {
+        cookie_pool::migrate_legacy_if_needed(&self.storage);
         let owner_username = sanitize_owner_username(req.owner_username.as_deref());
         let base_playlist_name = {
             let trimmed = req.playlist_name.trim();
@@ -240,12 +357,22 @@ impl DownloadManager {
             base_dir
         };
 
-        if let Some(existing) = find_active_batch_for_playlist(
+        let existing_active_id = find_active_batch_for_playlist(
             &lock_unpoisoned(&self.batches),
             &library_root,
             &playlist_name,
-        ) {
-            return Ok(existing.clone());
+        )
+        .map(|b| b.id.clone());
+
+        if let Some(active_id) = existing_active_id {
+            return self
+                .append_tracks_to_batch(
+                    &active_id,
+                    unique_tracks,
+                    req.default_category,
+                    confined_to_base,
+                )
+                .await;
         }
 
         let batch_id = Uuid::new_v4().to_string();
@@ -294,10 +421,13 @@ impl DownloadManager {
             tracks: track_states,
             error: None,
             rate_limited: false,
+            auto_resume_at: None,
+            auto_resume_attempts: 0,
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         lock_unpoisoned(&self.cancel_map).insert(batch_id.clone(), cancel_tx);
+        lock_unpoisoned(&self.accepting_appends).insert(batch_id.clone());
 
         {
             let mut list = lock_unpoisoned(&self.batches);
@@ -307,21 +437,7 @@ impl DownloadManager {
         let _ = self.storage.upsert_download_batch(batch.clone());
         emit_snapshot(&self.tx, &self.on_update, &batch);
 
-        let ctx = BatchRunContext {
-            batch_id,
-            library_root,
-            default_category: req.default_category,
-            inputs: unique_tracks,
-            storage: self.storage.clone(),
-            tools: self.tools.clone(),
-            batches: self.batches.clone(),
-            cancel_map: self.cancel_map.clone(),
-            active_pids: self.active_pids.clone(),
-            library_lock: self.library_lock.clone(),
-            in_flight_paths: self.in_flight_paths.clone(),
-            tx: self.tx.clone(),
-            on_update: self.on_update.clone(),
-        };
+        let ctx = self.make_run_context(batch_id, library_root, req.default_category);
 
         tauri::async_runtime::spawn(async move {
             run_batch_task(ctx, cancel_rx, None).await;
@@ -330,7 +446,147 @@ impl DownloadManager {
         Ok(batch)
     }
 
+    fn make_run_context(
+        &self,
+        batch_id: String,
+        library_root: PathBuf,
+        default_category: Option<String>,
+    ) -> BatchRunContext {
+        BatchRunContext {
+            batch_id,
+            library_root,
+            default_category,
+            storage: self.storage.clone(),
+            tools: self.tools.clone(),
+            batches: self.batches.clone(),
+            cancel_map: self.cancel_map.clone(),
+            active_pids: self.active_pids.clone(),
+            library_lock: self.library_lock.clone(),
+            in_flight_paths: self.in_flight_paths.clone(),
+            pending_appends: self.pending_appends.clone(),
+            accepting_appends: self.accepting_appends.clone(),
+            resume_timers: self.resume_timers.clone(),
+            manager_weak: self.manager_weak(),
+            tx: self.tx.clone(),
+            on_update: self.on_update.clone(),
+        }
+    }
+
+    pub async fn append_tracks_to_batch(
+        &self,
+        batch_id: &str,
+        mut tracks: Vec<DownloadTrackInput>,
+        default_category: Option<String>,
+        confined_to_base: bool,
+    ) -> Result<DownloadBatchSnapshot, String> {
+        if let Some(ref cat) = default_category {
+            for t in &mut tracks {
+                if t.category.is_none() {
+                    t.category = Some(cat.clone());
+                }
+            }
+        }
+
+        let target_dir_str = {
+            let list = lock_unpoisoned(&self.batches);
+            list.iter()
+                .find(|b| b.id == batch_id)
+                .map(|b| b.target_dir.clone())
+                .ok_or_else(|| "Download batch not found.".to_string())?
+        };
+        let library_root = PathBuf::from(&target_dir_str);
+        if confined_to_base {
+            ensure_dir_within_or_equal_base(&self.resolved_base_dir(), &library_root)?;
+        }
+
+        // Wait briefly if batch is mid-finalization (active but not accepting_appends).
+        for _ in 0..100 {
+            {
+                // Lock order: accepting_appends -> pending_appends -> batches
+                let accepting = lock_unpoisoned(&self.accepting_appends);
+                let mut pending = lock_unpoisoned(&self.pending_appends);
+                if accepting.contains(batch_id) {
+                    let mut list = lock_unpoisoned(&self.batches);
+                    let batch = list
+                        .iter_mut()
+                        .find(|b| b.id == batch_id)
+                        .ok_or_else(|| "Download batch not found.".to_string())?;
+                    let new_indices = merge_append_tracks(&mut batch.tracks, tracks);
+                    batch.total_tracks = batch.tracks.len();
+                    recompute_batch_counts(batch);
+                    if !new_indices.is_empty() {
+                        pending
+                            .entry(batch_id.to_string())
+                            .or_default()
+                            .extend(new_indices);
+                    }
+                    let cloned = batch.clone();
+                    drop(list);
+                    drop(pending);
+                    drop(accepting);
+                    let _ = self.storage.upsert_download_batch(cloned.clone());
+                    emit_snapshot(&self.tx, &self.on_update, &cloned);
+                    return Ok(cloned);
+                }
+            }
+
+            let still_active = lock_unpoisoned(&self.batches)
+                .iter()
+                .find(|b| b.id == batch_id)
+                .is_some_and(|b| b.status.is_active());
+            if !still_active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Finished / paused / canceled batch path
+        abort_resume_timer(&self.resume_timers, batch_id);
+
+        let (snapshot, new_indices) = {
+            let mut list = lock_unpoisoned(&self.batches);
+            let batch = list
+                .iter_mut()
+                .find(|b| b.id == batch_id)
+                .ok_or_else(|| "Download batch not found.".to_string())?;
+            if batch.status.is_active() {
+                return Err("Batch is finalizing; please try again in a moment.".to_string());
+            }
+            let new_indices = merge_append_tracks(&mut batch.tracks, tracks);
+            batch.total_tracks = batch.tracks.len();
+            batch.auto_resume_at = None;
+            if !new_indices.is_empty() {
+                batch.status = DownloadBatchStatus::PreparingTools;
+                batch.finished_at = None;
+                batch.error = None;
+                batch.rate_limited = false;
+            }
+            recompute_batch_counts(batch);
+            (batch.clone(), new_indices)
+        };
+
+        let _ = self.storage.upsert_download_batch(snapshot.clone());
+        emit_snapshot(&self.tx, &self.on_update, &snapshot);
+
+        if new_indices.is_empty() {
+            return Ok(snapshot);
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        lock_unpoisoned(&self.cancel_map).insert(batch_id.to_string(), cancel_tx);
+        lock_unpoisoned(&self.accepting_appends).insert(batch_id.to_string());
+
+        let ctx = self.make_run_context(batch_id.to_string(), library_root, default_category);
+        let only_set: HashSet<usize> = new_indices.into_iter().collect();
+        tauri::async_runtime::spawn(async move {
+            run_batch_task(ctx, cancel_rx, Some(only_set)).await;
+        });
+
+        Ok(snapshot)
+    }
+
     pub fn cancel_batch(&self, batch_id: &str) -> Result<DownloadBatchSnapshot, String> {
+        abort_resume_timer(&self.resume_timers, batch_id);
         let tx = lock_unpoisoned(&self.cancel_map).get(batch_id).cloned();
         if let Some(sender) = tx {
             let _ = sender.send(true);
@@ -355,6 +611,16 @@ impl DownloadManager {
         batch_id: &str,
         confined_to_base: bool,
     ) -> Result<DownloadBatchSnapshot, String> {
+        self.retry_failed_batch_inner(batch_id, confined_to_base, true)
+    }
+
+    pub(crate) fn retry_failed_batch_inner(
+        &self,
+        batch_id: &str,
+        confined_to_base: bool,
+        reset_attempts: bool,
+    ) -> Result<DownloadBatchSnapshot, String> {
+        abort_resume_timer(&self.resume_timers, batch_id);
         let existing = lock_unpoisoned(&self.batches)
             .iter()
             .find(|b| b.id == batch_id)
@@ -391,26 +657,15 @@ impl DownloadManager {
             return Err("No failed or canceled tracks to retry in this batch.".to_string());
         }
 
-        let inputs: Vec<DownloadTrackInput> = existing
-            .tracks
-            .iter()
-            .map(|tr| DownloadTrackInput {
-                video_id: tr.video_id.clone(),
-                title: tr.title.clone(),
-                artist: tr.artist.clone(),
-                album: tr.album.clone(),
-                duration_sec: tr.duration_sec,
-                thumbnail_url: None,
-                category: tr.category.clone(),
-                music_video_type: tr.music_video_type,
-            })
-            .collect();
-
         let mut reset_batch = existing.clone();
         reset_batch.status = DownloadBatchStatus::PreparingTools;
         reset_batch.finished_at = None;
         reset_batch.error = None;
         reset_batch.rate_limited = false;
+        reset_batch.auto_resume_at = None;
+        if reset_attempts {
+            reset_batch.auto_resume_attempts = 0;
+        }
         for &idx in &retry_indices {
             let tr = &mut reset_batch.tracks[idx];
             tr.status = DownloadTrackStatus::Queued;
@@ -423,6 +678,7 @@ impl DownloadManager {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         lock_unpoisoned(&self.cancel_map).insert(batch_id.to_string(), cancel_tx);
+        lock_unpoisoned(&self.accepting_appends).insert(batch_id.to_string());
 
         {
             let mut list = lock_unpoisoned(&self.batches);
@@ -433,22 +689,7 @@ impl DownloadManager {
         let _ = self.storage.upsert_download_batch(reset_batch.clone());
         emit_snapshot(&self.tx, &self.on_update, &reset_batch);
 
-        let ctx = BatchRunContext {
-            batch_id: batch_id.to_string(),
-            library_root,
-            default_category: None,
-            inputs,
-            storage: self.storage.clone(),
-            tools: self.tools.clone(),
-            batches: self.batches.clone(),
-            cancel_map: self.cancel_map.clone(),
-            active_pids: self.active_pids.clone(),
-            library_lock: self.library_lock.clone(),
-            in_flight_paths: self.in_flight_paths.clone(),
-            tx: self.tx.clone(),
-            on_update: self.on_update.clone(),
-        };
-
+        let ctx = self.make_run_context(batch_id.to_string(), library_root, None);
         let only_set: HashSet<usize> = retry_indices.into_iter().collect();
         tauri::async_runtime::spawn(async move {
             run_batch_task(ctx, cancel_rx, Some(only_set)).await;
@@ -457,12 +698,123 @@ impl DownloadManager {
         Ok(reset_batch)
     }
 
+    pub fn cancel_auto_resume(&self, batch_id: &str) -> Result<DownloadBatchSnapshot, String> {
+        abort_resume_timer(&self.resume_timers, batch_id);
+        let mut list = lock_unpoisoned(&self.batches);
+        let batch = list
+            .iter_mut()
+            .find(|b| b.id == batch_id)
+            .ok_or_else(|| "Download batch not found.".to_string())?;
+        batch.auto_resume_at = None;
+        batch.auto_resume_attempts = 0;
+        if batch.rate_limited && batch.failed_count > 0 {
+            batch.error = Some(
+                "YouTube rate limit reached. Add a fresh cookie or tap Resume Now.".to_string(),
+            );
+        }
+        let cloned = batch.clone();
+        drop(list);
+        let _ = self.storage.upsert_download_batch(cloned.clone());
+        emit_snapshot(&self.tx, &self.on_update, &cloned);
+        Ok(cloned)
+    }
+
+    pub fn resume_waiting_now(&self) {
+        let waiting_ids: Vec<String> = {
+            let list = lock_unpoisoned(&self.batches);
+            list.iter()
+                .filter(|b| !b.status.is_active() && b.auto_resume_at.is_some() && b.failed_count > 0)
+                .map(|b| b.id.clone())
+                .collect()
+        };
+        for id in waiting_ids {
+            abort_resume_timer(&self.resume_timers, &id);
+            let _ = self.retry_failed_batch_inner(&id, false, true);
+        }
+    }
+
+    pub fn reschedule_pending_auto_resumes(&self) {
+        let now = Utc::now();
+        let pending: Vec<(String, Duration)> = {
+            let list = lock_unpoisoned(&self.batches);
+            list.iter()
+                .filter(|b| !b.status.is_active() && b.failed_count > 0)
+                .filter_map(|b| {
+                    let raw = b.auto_resume_at.as_deref()?;
+                    let ts = chrono::DateTime::parse_from_rfc3339(raw)
+                        .ok()
+                        .map(|d| d.with_timezone(&Utc))?;
+                    let delay_secs = (ts - now).num_seconds().max(0) as u64 + 10;
+                    Some((b.id.clone(), Duration::from_secs(delay_secs)))
+                })
+                .collect()
+        };
+        let weak = self.manager_weak();
+        for (id, delay) in pending {
+            schedule_auto_resume(&weak, &self.resume_timers, id, delay);
+        }
+    }
+
+    pub fn remove_batch(
+        &self,
+        batch_id: &str,
+        owner: Option<&str>,
+    ) -> Result<Vec<DownloadBatchSnapshot>, String> {
+        let norm_owner = sanitize_owner_username(owner);
+        {
+            let list = lock_unpoisoned(&self.batches);
+            let Some(found) = list.iter().find(|b| b.id == batch_id) else {
+                return Err("Download batch not found.".to_string());
+            };
+            if let Some(ref u) = norm_owner {
+                let owner_ok = found
+                    .owner_username
+                    .as_deref()
+                    .is_some_and(|bo| bo.eq_ignore_ascii_case(u));
+                if !owner_ok {
+                    return Err("Forbidden: batch belongs to another user.".to_string());
+                }
+            }
+        }
+
+        if let Some(sender) = lock_unpoisoned(&self.cancel_map).get(batch_id).cloned() {
+            let _ = sender.send(true);
+        }
+        abort_resume_timer(&self.resume_timers, batch_id);
+        {
+            let mut accepting = lock_unpoisoned(&self.accepting_appends);
+            let mut pending = lock_unpoisoned(&self.pending_appends);
+            accepting.remove(batch_id);
+            pending.remove(batch_id);
+        }
+
+        let mut list = lock_unpoisoned(&self.batches);
+        list.retain(|b| b.id != batch_id);
+        let to_save = list.clone();
+        let visible = if let Some(ref u) = norm_owner {
+            list.iter()
+                .filter(|b| {
+                    b.owner_username
+                        .as_deref()
+                        .is_some_and(|bo| bo.eq_ignore_ascii_case(u))
+                })
+                .cloned()
+                .collect()
+        } else {
+            to_save.clone()
+        };
+        drop(list);
+        let _ = self.storage.save_download_batches(&to_save);
+        Ok(visible)
+    }
+
     pub fn clear_finished(&self, owner: Option<&str>) -> Vec<DownloadBatchSnapshot> {
         let norm_owner = sanitize_owner_username(owner);
         let mut list = lock_unpoisoned(&self.batches);
         if let Some(ref u) = norm_owner {
             list.retain(|b| {
                 b.status.is_active()
+                    || b.auto_resume_at.is_some()
                     || !b
                         .owner_username
                         .as_deref()
@@ -482,7 +834,7 @@ impl DownloadManager {
             let _ = self.storage.save_download_batches(&to_save);
             visible
         } else {
-            list.retain(|b| b.status.is_active());
+            list.retain(|b| b.status.is_active() || b.auto_resume_at.is_some());
             let remaining = list.clone();
             drop(list);
             let _ = self.storage.save_download_batches(&remaining);
@@ -502,7 +854,6 @@ struct BatchRunContext {
     batch_id: String,
     library_root: PathBuf,
     default_category: Option<String>,
-    inputs: Vec<DownloadTrackInput>,
     storage: AppStorage,
     tools: Arc<DownloadToolsManager>,
     batches: Arc<Mutex<Vec<DownloadBatchSnapshot>>>,
@@ -510,6 +861,10 @@ struct BatchRunContext {
     active_pids: Arc<Mutex<HashSet<u32>>>,
     library_lock: Arc<Mutex<()>>,
     in_flight_paths: Arc<Mutex<HashSet<String>>>,
+    pending_appends: Arc<Mutex<HashMap<String, Vec<usize>>>>,
+    accepting_appends: Arc<Mutex<HashSet<String>>>,
+    resume_timers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    manager_weak: Weak<DownloadManager>,
     tx: broadcast::Sender<DownloadBatchSnapshot>,
     on_update: Arc<Mutex<Option<DownloadUpdateCallback>>>,
 }
@@ -525,11 +880,41 @@ impl Drop for InFlightPathGuard {
     }
 }
 
+fn build_inputs_from_snapshot(
+    batches: &Mutex<Vec<DownloadBatchSnapshot>>,
+    batch_id: &str,
+) -> Vec<DownloadTrackInput> {
+    let list = lock_unpoisoned(batches);
+    let Some(batch) = list.iter().find(|b| b.id == batch_id) else {
+        return Vec::new();
+    };
+    batch
+        .tracks
+        .iter()
+        .map(|tr| DownloadTrackInput {
+            video_id: tr.video_id.clone(),
+            title: tr.title.clone(),
+            artist: tr.artist.clone(),
+            album: tr.album.clone(),
+            duration_sec: tr.duration_sec,
+            thumbnail_url: None,
+            category: tr.category.clone(),
+            music_video_type: tr.music_video_type,
+        })
+        .collect()
+}
+
 async fn run_batch_task(
     ctx: BatchRunContext,
     cancel_rx: watch::Receiver<bool>,
     only_indices: Option<HashSet<usize>>,
 ) {
+    let prev_success = lock_unpoisoned(&ctx.batches)
+        .iter()
+        .find(|b| b.id == ctx.batch_id)
+        .map(|b| b.completed_count + b.skipped_count)
+        .unwrap_or(0);
+
     let tool_paths = match ctx.tools.ensure_ready().await {
         Ok(paths) => paths,
         Err(err) => {
@@ -571,13 +956,175 @@ async fn run_batch_task(
         return;
     }
 
+    let mut current_only = only_indices;
+    loop {
+        let rate_limited_tripped =
+            run_download_pass(&ctx, &tool_paths, &cancel_rx, current_only.as_ref()).await;
+        if *cancel_rx.borrow() {
+            break;
+        }
+
+        // Lock order: accepting_appends -> pending_appends
+        let next_indices = {
+            let mut accepting = lock_unpoisoned(&ctx.accepting_appends);
+            let mut pending = lock_unpoisoned(&ctx.pending_appends);
+            if let Some(indices) = pending.remove(&ctx.batch_id).filter(|v| !v.is_empty()) {
+                let (_, has_ready, _) = cookie_pool::pool_status(ctx.storage.dir(), Utc::now());
+                if rate_limited_tripped && !has_ready {
+                    let mut list = lock_unpoisoned(&ctx.batches);
+                    if let Some(batch) = list.iter_mut().find(|b| b.id == ctx.batch_id) {
+                        for idx in indices {
+                            if let Some(tr) = batch.tracks.get_mut(idx) {
+                                if !tr.status.is_terminal_success() {
+                                    tr.status = DownloadTrackStatus::Failed;
+                                    tr.speed = None;
+                                    tr.eta = None;
+                                    tr.error = Some(
+                                        "Paused: YouTube rate limit reached. Will auto-resume."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        batch.rate_limited = true;
+                        recompute_batch_counts(batch);
+                    }
+                    accepting.remove(&ctx.batch_id);
+                    None
+                } else {
+                    Some(indices)
+                }
+            } else {
+                accepting.remove(&ctx.batch_id);
+                None
+            }
+        };
+
+        if let Some(indices) = next_indices {
+            current_only = Some(indices.into_iter().collect());
+        } else {
+            break;
+        }
+    }
+
+    let was_canceled = *cancel_rx.borrow();
+    finalize_manifest_and_m3u8(&ctx, was_canceled);
+
+    if !was_canceled {
+        let should_scan = {
+            let list = lock_unpoisoned(&ctx.batches);
+            list.iter().find(|b| b.id == ctx.batch_id).is_some_and(|b| {
+                b.m3u8_path.is_some()
+                    && matches!(
+                        b.status,
+                        DownloadBatchStatus::Completed | DownloadBatchStatus::CompletedWithErrors
+                    )
+            })
+        };
+        if should_scan {
+            let settings = ctx.storage.load_settings();
+            let secrets = ctx.storage.load_secrets();
+            let url = settings.navidrome_url.as_deref().unwrap_or("");
+            let user = settings.navidrome_username.as_deref().unwrap_or("");
+            let outcome = trigger_quick_scan(url, user, &secrets.navidrome_password).await;
+            match outcome {
+                NavidromeScanOutcome::Triggered => {
+                    update_batch(&ctx, |b| {
+                        b.navidrome_scan_status = Some("triggered".to_string());
+                        b.navidrome_scan_error = None;
+                    });
+                }
+                NavidromeScanOutcome::Failed(err) => {
+                    update_batch(&ctx, |b| {
+                        b.navidrome_scan_status = Some("failed".to_string());
+                        b.navidrome_scan_error = Some(err);
+                    });
+                }
+                NavidromeScanOutcome::NotConfigured => {}
+            }
+        }
+
+        // Auto-resume scheduling when rate-limited with failed tracks
+        let schedule_info = {
+            let list = lock_unpoisoned(&ctx.batches);
+            list.iter()
+                .find(|b| b.id == ctx.batch_id)
+                .map(|b| {
+                    (
+                        b.rate_limited && b.failed_count > 0,
+                        b.completed_count + b.skipped_count,
+                        b.auto_resume_attempts,
+                    )
+                })
+        };
+        if let Some((needs_resume, current_success, prev_attempts)) = schedule_info {
+            if needs_resume {
+                let next_attempts = if current_success > prev_success {
+                    0
+                } else {
+                    prev_attempts.saturating_add(1)
+                };
+                if next_attempts <= MAX_ZERO_PROGRESS_AUTO_RESUMES {
+                    let now = Utc::now();
+                    let (_, has_ready, next_ready_at) =
+                        cookie_pool::pool_status(ctx.storage.dir(), now);
+                    let delay = compute_auto_resume_delay(has_ready, next_ready_at, now);
+                    let resume_at =
+                        (now + chrono::Duration::seconds(delay.as_secs() as i64)).to_rfc3339();
+                    update_batch(&ctx, |b| {
+                        b.auto_resume_at = Some(resume_at);
+                        b.auto_resume_attempts = next_attempts;
+                    });
+                    schedule_auto_resume(
+                        &ctx.manager_weak,
+                        &ctx.resume_timers,
+                        ctx.batch_id.clone(),
+                        delay,
+                    );
+                } else {
+                    update_batch(&ctx, |b| {
+                        b.auto_resume_at = None;
+                        b.auto_resume_attempts = next_attempts;
+                        b.error = Some(
+                            "Auto-resume paused after repeated rate limits. Add a fresh cookie or tap Resume Now."
+                                .to_string(),
+                        );
+                    });
+                }
+            } else {
+                update_batch(&ctx, |b| {
+                    b.auto_resume_at = None;
+                    b.auto_resume_attempts = 0;
+                });
+            }
+        }
+    } else {
+        update_batch(&ctx, |b| {
+            b.auto_resume_at = None;
+        });
+    }
+
+    persist_and_cleanup(&ctx).await;
+}
+
+async fn run_download_pass(
+    ctx: &BatchRunContext,
+    tool_paths: &ResolvedToolPaths,
+    cancel_rx: &watch::Receiver<bool>,
+    only_indices: Option<&HashSet<usize>>,
+) -> bool {
+    let inputs = build_inputs_from_snapshot(&ctx.batches, &ctx.batch_id);
+    if inputs.is_empty() {
+        return false;
+    }
+
     let (planned, promoted_from_list) = {
         let _guard = lock_unpoisoned(&ctx.library_lock);
         let mut index = load_library_index(&ctx.library_root);
         let mut index_dirty = sync_library_index_with_disk(&ctx.library_root, &mut index);
         let mut planned = plan_library_tracks(
             &ctx.library_root,
-            &ctx.inputs,
+            &inputs,
             ctx.default_category.as_deref(),
             &index,
         );
@@ -629,17 +1176,20 @@ async fn run_batch_task(
         (planned, promoted_from_list)
     };
 
-    update_batch(&ctx, |b| {
+    update_batch(ctx, |b| {
         b.status = DownloadBatchStatus::Running;
         for (idx, plan) in planned.iter().enumerate() {
+            let should_run = only_indices
+                .as_ref()
+                .is_none_or(|set| set.contains(&idx));
+            if !should_run {
+                continue;
+            }
             if let Some(tr) = b.tracks.get_mut(idx) {
                 tr.filename = plan.relative_path.clone();
                 tr.category = Some(plan.category.clone());
                 tr.promoted_from = promoted_from_list.get(idx).cloned().flatten();
-                let should_run = only_indices
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&idx));
-                if should_run && plan.already_exists {
+                if plan.already_exists {
                     tr.status = DownloadTrackStatus::SkippedExisting;
                     tr.percent = 100.0;
                     tr.speed = None;
@@ -652,13 +1202,6 @@ async fn run_batch_task(
 
     let settings = ctx.storage.load_settings();
     let concurrency = usize::from(settings.download_concurrency.clamp(1, 8));
-    let cookies_path = settings
-        .download_cookies_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
 
     let sem = Arc::new(Semaphore::new(concurrency));
     let rate_limited_flag = Arc::new(AtomicBool::new(false));
@@ -679,13 +1222,13 @@ async fn run_batch_task(
         let first_launch_ref = first_launch.clone();
         let next_launch_ref = next_launch_at.clone();
         let tools_clone = tool_paths.clone();
-        let cookies_clone = cookies_path.clone();
+        let storage_dir = ctx.storage.dir().to_path_buf();
         let library_root = ctx.library_root.clone();
         let category_dir = plan.category.clone();
         let rel_path = plan.relative_path.clone();
         let video_id = plan.video_id.clone();
         let stem = plan.stem.clone();
-        let input_track = ctx.inputs.get(idx).cloned();
+        let input_track = inputs.get(idx).cloned();
         let in_flight_paths = ctx.in_flight_paths.clone();
         let mut rx_cancel = cancel_rx.clone();
         let batches_ref = ctx.batches.clone();
@@ -725,8 +1268,7 @@ async fn run_batch_task(
                         tr.speed = None;
                         tr.eta = None;
                         tr.error = Some(
-                            "Paused: YouTube rate limit reached. Change cookie or wait, then click Retry Failed."
-                                .to_string(),
+                            "Paused: YouTube rate limit reached. Will auto-resume.".to_string(),
                         );
                     },
                 );
@@ -848,14 +1390,52 @@ async fn run_batch_task(
                             tr.speed = None;
                             tr.eta = None;
                             tr.error = Some(
-                                "Paused: YouTube rate limit reached. Change cookie or wait, then click Retry Failed."
-                                    .to_string(),
+                                "Paused: YouTube rate limit reached. Will auto-resume.".to_string(),
                             );
                         },
                     );
                     return;
                 }
             }
+
+            let (used_cookie_id, temp_cookies_path) =
+                match cookie_pool::acquire(&storage_dir, Utc::now()) {
+                    PoolAcquireResult::Cookie(acquired) => {
+                        let tmp = std::env::temp_dir()
+                            .join(format!("ytm-deck-cookies-{}-{}.txt", batch_id, idx));
+                        if std::fs::copy(&acquired.path, &tmp).is_ok() {
+                            (Some(acquired.id), Some(tmp))
+                        } else {
+                            (Some(acquired.id), None)
+                        }
+                    }
+                    PoolAcquireResult::AllCoolingDown { .. } => {
+                        rate_limited_ref.store(true, Ordering::SeqCst);
+                        let mut list = lock_unpoisoned(&batches_ref);
+                        if let Some(batch) = list.iter_mut().find(|b| b.id == batch_id) {
+                            if let Some(tr) = batch.tracks.get_mut(idx) {
+                                tr.status = DownloadTrackStatus::Failed;
+                                tr.speed = None;
+                                tr.eta = None;
+                                tr.error = Some(
+                                    "Paused: YouTube rate limit reached. Will auto-resume."
+                                        .to_string(),
+                                );
+                            }
+                            batch.rate_limited = true;
+                            batch.error = Some(
+                                "YouTube rate limit reached. Auto-resuming after cooldown — or add a fresh cookie to continue now."
+                                    .to_string(),
+                            );
+                            recompute_batch_counts(batch);
+                            let cloned = batch.clone();
+                            drop(list);
+                            emit_snapshot(&tx, &on_update, &cloned);
+                        }
+                        return;
+                    }
+                    PoolAcquireResult::Empty => (None, None),
+                };
 
             update_track_in_batch(
                 &batches_ref,
@@ -869,16 +1449,6 @@ async fn run_batch_task(
                     tr.error = None;
                 },
             );
-
-            let temp_cookies_path = cookies_clone.as_deref().and_then(|orig| {
-                let tmp = std::env::temp_dir()
-                    .join(format!("ytm-deck-cookies-{}-{}.txt", batch_id, idx));
-                if std::fs::copy(orig, &tmp).is_ok() {
-                    Some(tmp)
-                } else {
-                    None
-                }
-            });
 
             let args = build_ytdlp_args(
                 &video_id,
@@ -986,7 +1556,15 @@ async fn run_batch_task(
                     cleanup_partial_files(&target_dir, &stem);
                     let hit_rate_limit = is_youtube_rate_limit_error(&err_msg);
                     if hit_rate_limit {
-                        rate_limited_ref.store(true, Ordering::SeqCst);
+                        if let Some(cid) = used_cookie_id {
+                            let (has_another_ready, _) =
+                                cookie_pool::mark_rate_limited(&storage_dir, &cid, Utc::now());
+                            if !has_another_ready {
+                                rate_limited_ref.store(true, Ordering::SeqCst);
+                            }
+                        } else {
+                            rate_limited_ref.store(true, Ordering::SeqCst);
+                        }
                     }
                     let mut list = lock_unpoisoned(&batches_ref);
                     if let Some(batch) = list.iter_mut().find(|b| b.id == batch_id) {
@@ -999,7 +1577,7 @@ async fn run_batch_task(
                         if hit_rate_limit {
                             batch.rate_limited = true;
                             batch.error = Some(
-                                "YouTube rate limit reached. Switch to a fresh YouTube cookie or wait ~30–60 min, then retry failed tracks."
+                                "YouTube rate limit reached. Auto-resuming after cooldown — or add a fresh cookie to continue now."
                                     .to_string(),
                             );
                         }
@@ -1017,51 +1595,14 @@ async fn run_batch_task(
         let _ = h.await;
     }
 
-    let was_canceled = *cancel_rx.borrow();
-    finalize_manifest_and_m3u8(&ctx, was_canceled);
-
-    if !was_canceled {
-        let should_scan = {
-            let list = lock_unpoisoned(&ctx.batches);
-            list.iter().find(|b| b.id == ctx.batch_id).is_some_and(|b| {
-                b.m3u8_path.is_some()
-                    && matches!(
-                        b.status,
-                        DownloadBatchStatus::Completed | DownloadBatchStatus::CompletedWithErrors
-                    )
-            })
-        };
-        if should_scan {
-            let settings = ctx.storage.load_settings();
-            let secrets = ctx.storage.load_secrets();
-            let url = settings.navidrome_url.as_deref().unwrap_or("");
-            let user = settings.navidrome_username.as_deref().unwrap_or("");
-            let outcome = trigger_quick_scan(url, user, &secrets.navidrome_password).await;
-            match outcome {
-                NavidromeScanOutcome::Triggered => {
-                    update_batch(&ctx, |b| {
-                        b.navidrome_scan_status = Some("triggered".to_string());
-                        b.navidrome_scan_error = None;
-                    });
-                }
-                NavidromeScanOutcome::Failed(err) => {
-                    update_batch(&ctx, |b| {
-                        b.navidrome_scan_status = Some("failed".to_string());
-                        b.navidrome_scan_error = Some(err);
-                    });
-                }
-                NavidromeScanOutcome::NotConfigured => {}
-            }
-        }
-    }
-
-    persist_and_cleanup(&ctx).await;
+    rate_limited_flag.load(Ordering::SeqCst)
 }
 
 async fn finalize_canceled(ctx: &BatchRunContext, only_indices: Option<&HashSet<usize>>) {
     update_batch(ctx, |b| {
         b.status = DownloadBatchStatus::Canceled;
         b.finished_at = Some(Utc::now().to_rfc3339());
+        b.auto_resume_at = None;
         for (idx, tr) in b.tracks.iter_mut().enumerate() {
             if only_indices.is_none_or(|s| s.contains(&idx)) && !tr.status.is_terminal_success() {
                 tr.status = DownloadTrackStatus::Canceled;
@@ -1195,6 +1736,12 @@ fn finalize_manifest_and_m3u8(ctx: &BatchRunContext, was_canceled: bool) {
 
 async fn persist_and_cleanup(ctx: &BatchRunContext) {
     lock_unpoisoned(&ctx.cancel_map).remove(&ctx.batch_id);
+    {
+        let mut accepting = lock_unpoisoned(&ctx.accepting_appends);
+        let mut pending = lock_unpoisoned(&ctx.pending_appends);
+        accepting.remove(&ctx.batch_id);
+        pending.remove(&ctx.batch_id);
+    }
     let snap = lock_unpoisoned(&ctx.batches)
         .iter()
         .find(|b| b.id == ctx.batch_id)
@@ -1749,6 +2296,8 @@ mod tests {
             tracks: vec![],
             error: None,
             rate_limited: false,
+            auto_resume_at: None,
+            auto_resume_attempts: 0,
         };
 
         let finished = vec![
@@ -1952,6 +2501,142 @@ mod tests {
         assert!(is_youtube_rate_limit_error("HTTP Error 429: Too Many Requests"));
         assert!(is_youtube_rate_limit_error("Sign in to confirm you're not a bot"));
         assert!(!is_youtube_rate_limit_error("ERROR: Video unavailable. This video has been removed by the uploader"));
+    }
+
+    #[test]
+    fn compute_auto_resume_delay_respects_ready_cooling_and_empty_pool() {
+        let now = Utc::now();
+        assert_eq!(
+            compute_auto_resume_delay(true, None, now),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            compute_auto_resume_delay(false, Some(now + chrono::Duration::minutes(42)), now),
+            Duration::from_secs(42 * 60)
+        );
+        assert_eq!(
+            compute_auto_resume_delay(false, Some(now + chrono::Duration::minutes(120)), now),
+            Duration::from_secs(AUTO_RESUME_DELAY_SECONDS as u64)
+        );
+        assert_eq!(
+            compute_auto_resume_delay(false, None, now),
+            Duration::from_secs(AUTO_RESUME_DELAY_SECONDS as u64)
+        );
+    }
+
+    #[test]
+    fn merge_append_tracks_skips_done_requeues_failed_and_appends_new() {
+        let make_state = |vid: &str, status: DownloadTrackStatus| DownloadTrackState {
+            video_id: vid.to_string(),
+            title: format!("Title {vid}"),
+            artist: "Artist".to_string(),
+            album: None,
+            duration_sec: Some(180),
+            filename: String::new(),
+            status,
+            percent: 0.0,
+            speed: None,
+            eta: None,
+            error: Some("err".to_string()),
+            category: None,
+            promoted_from: None,
+            music_video_type: None,
+        };
+        let make_input = |vid: &str| DownloadTrackInput {
+            video_id: vid.to_string(),
+            title: format!("Title {vid}"),
+            artist: "Artist".to_string(),
+            album: None,
+            duration_sec: Some(180),
+            thumbnail_url: None,
+            category: None,
+            music_video_type: None,
+        };
+
+        let mut existing = vec![
+            make_state("done1", DownloadTrackStatus::Completed),
+            make_state("fail1", DownloadTrackStatus::Failed),
+        ];
+        let indices = merge_append_tracks(
+            &mut existing,
+            vec![make_input("done1"), make_input("fail1"), make_input("new1"), make_input("new1")],
+        );
+        assert_eq!(indices, vec![1, 2]);
+        assert_eq!(existing.len(), 3);
+        assert_eq!(existing[1].status, DownloadTrackStatus::Queued);
+        assert!(existing[1].error.is_none());
+        assert_eq!(existing[2].video_id, "new1");
+    }
+
+    #[test]
+    fn batch_snapshot_serde_back_compat_without_auto_resume_fields() {
+        let legacy_json = r#"{
+            "id": "b1",
+            "playlistName": "Mix",
+            "targetDir": "/tmp",
+            "m3u8Path": null,
+            "appendMode": false,
+            "status": "completed",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "finishedAt": null,
+            "totalTracks": 0,
+            "completedCount": 0,
+            "skippedCount": 0,
+            "failedCount": 0,
+            "tracks": [],
+            "error": null
+        }"#;
+        let parsed: DownloadBatchSnapshot = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.auto_resume_at, None);
+        assert_eq!(parsed.auto_resume_attempts, 0);
+        assert!(!parsed.rate_limited);
+    }
+
+    #[test]
+    fn remove_batch_deletes_entry_and_enforces_owner() {
+        let base = std::env::temp_dir().join(format!("ytm-deck-rm-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let storage = AppStorage::new(base.clone());
+        let tools = Arc::new(DownloadToolsManager::new(base.join("bin")));
+        let mgr = DownloadManager::new(storage, tools, base.join("music"));
+
+        let b1 = DownloadBatchSnapshot {
+            id: "b1".to_string(),
+            playlist_name: "Mix (@alice)".to_string(),
+            target_dir: base.join("music").to_string_lossy().to_string(),
+            m3u8_path: None,
+            append_mode: false,
+            replace_existing: false,
+            owner_username: Some("alice".to_string()),
+            navidrome_scan_status: None,
+            navidrome_scan_error: None,
+            status: DownloadBatchStatus::Completed,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            finished_at: None,
+            total_tracks: 0,
+            completed_count: 0,
+            skipped_count: 0,
+            failed_count: 0,
+            tracks: vec![],
+            error: None,
+            rate_limited: false,
+            auto_resume_at: None,
+            auto_resume_attempts: 0,
+        };
+        let b2 = DownloadBatchSnapshot {
+            id: "b2".to_string(),
+            owner_username: Some("bob".to_string()),
+            ..b1.clone()
+        };
+        *lock_unpoisoned(&mgr.batches) = vec![b1, b2];
+
+        assert!(mgr.remove_batch("b2", Some("alice")).is_err());
+        let visible_alice = mgr.remove_batch("b1", Some("alice")).unwrap();
+        assert!(visible_alice.is_empty());
+        assert_eq!(mgr.list_batches().len(), 1);
+        assert_eq!(mgr.list_batches()[0].id, "b2");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

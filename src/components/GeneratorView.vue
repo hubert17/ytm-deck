@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import {
   AlertTriangle,
   BookmarkPlus,
@@ -77,6 +77,8 @@ const { active: aiPromptCopied, trigger: triggerAiPromptCopied } = useTransientF
 const { confirmingKey, requestOrConfirm } = useConfirmAction(3000);
 const aiPromptModalOpen = ref(false);
 const showAiCopiedGuide = ref(false);
+const showSimpleSkippedReview = ref(false);
+const simpleReviewRef = ref<HTMLElement | null>(null);
 const lastCopiedPreset = ref<AiPromptPreset>('curator');
 const libraryBaseDirInput = ref('');
 const PLAYLIST_NAME_MAX_RECOMMENDED = 32;
@@ -104,6 +106,21 @@ function setPluginViewMode(next: 'simple' | 'advanced') {
   } catch {
     // Ignore storage errors
   }
+}
+
+watch(
+  () => [gen.resolving, gen.resolvedRows.length] as const,
+  ([resolving, len]) => {
+    if (resolving || len === 0) {
+      showSimpleSkippedReview.value = false;
+    }
+  }
+);
+
+async function openSimpleSkippedReview() {
+  showSimpleSkippedReview.value = true;
+  await nextTick();
+  simpleReviewRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 watch(
@@ -531,7 +548,7 @@ async function handleCopyAiPrompt(preset: AiPromptPreset = 'curator') {
                 <DropdownMenuSeparator class="my-1 h-px bg-[var(--border)]" />
                 <DropdownMenuItem
                   class="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-amber-700 dark:text-amber-300 outline-none cursor-pointer data-[highlighted]:bg-[var(--muted)]"
-                  @select="setPluginViewMode('advanced')"
+                  @select="openSimpleSkippedReview()"
                 >
                   <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
                   <span>Review Skipped Songs ({{ gen.rowCounts.skipped }})</span>
@@ -927,7 +944,16 @@ async function handleCopyAiPrompt(preset: AiPromptPreset = 'curator') {
 
             <div class="flex flex-wrap items-center justify-end gap-2 shrink-0">
               <Button
-                v-if="gen.activeDownloadBatchId"
+                v-if="gen.queueAction === 'append'"
+                variant="primary"
+                size="sm"
+                :disabled="gen.startingDownload"
+                @click="handleSimpleQueueResolved"
+              >
+                Add {{ gen.pendingAppendRows.length }} to Queue
+              </Button>
+              <Button
+                v-else-if="gen.activeDownloadBatchId"
                 variant="primary"
                 size="sm"
                 @click="emit('navigateDownloads')"
@@ -946,11 +972,23 @@ async function handleCopyAiPrompt(preset: AiPromptPreset = 'curator') {
                 v-if="gen.rowCounts.skipped > 0 || gen.rowCounts.includedMatched === 0"
                 variant="ghost"
                 size="sm"
-                @click="setPluginViewMode('advanced')"
+                @click="openSimpleSkippedReview()"
               >
-                {{ gen.rowCounts.includedMatched === 0 ? 'Review in Advanced View' : `Review ${gen.rowCounts.skipped} skipped` }}
+                {{ gen.rowCounts.includedMatched === 0 ? 'Review skipped songs' : `Review ${gen.rowCounts.skipped} skipped` }}
               </Button>
             </div>
+          </div>
+
+          <div
+            v-if="showSimpleSkippedReview && gen.reviewSkippedLines.length > 0"
+            ref="simpleReviewRef"
+            class="pt-2"
+          >
+            <ResolveReviewTable
+              variant="skipped"
+              @close="showSimpleSkippedReview = false"
+              @navigate-downloads="emit('navigateDownloads')"
+            />
           </div>
         </div>
       </template>

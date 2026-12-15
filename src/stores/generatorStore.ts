@@ -1,7 +1,8 @@
 import { acceptHMRUpdate, defineStore } from 'pinia';
-import { computed, ref, watch } from 'vue';
+import { computed, ref, toRaw, watch } from 'vue';
 import {
   getTransport,
+  type DownloadTrackInput,
   type DraftPlaylist,
   type ExistingLibraryPlaylistCheck,
   type PlaylistPrivacy,
@@ -36,8 +37,11 @@ export const useGeneratorStore = defineStore('generator', () => {
   const activeDownloadBatchId = ref<string | null>(null);
   const startingDownload = ref(false);
   const lastPublishedDownloadSignature = ref<string | null>(null);
+  const lastPublished = ref<{ key: string; batchId: string; videoIds: string[] } | null>(null);
   const existingPlaylistInfo = ref<ExistingLibraryPlaylistCheck | null>(null);
   const pendingConflictCheck = ref<ExistingLibraryPlaylistCheck | null>(null);
+  const reviewSkippedLines = ref<number[]>([]);
+  const acceptedSkippedBackups = ref<Record<number, ResolvedTrackRow>>({});
 
   const effectivePlaylistTitle = computed(() => {
     const fallback = isPoordooytifyPlugin ? 'My Playlist' : 'YTM-Deck Downloads';
@@ -168,8 +172,11 @@ export const useGeneratorStore = defineStore('generator', () => {
     publishResult.value = null;
     activeDownloadBatchId.value = null;
     lastPublishedDownloadSignature.value = null;
+    lastPublished.value = null;
     existingPlaylistInfo.value = null;
     pendingConflictCheck.value = null;
+    reviewSkippedLines.value = [];
+    acceptedSkippedBackups.value = {};
     defaultCategory.value = null;
     loadingVideoAlts.value = {};
     actionError.value = null;
@@ -186,6 +193,8 @@ export const useGeneratorStore = defineStore('generator', () => {
     activeDownloadBatchId.value = null;
     lastPublishedDownloadSignature.value = null;
     pendingConflictCheck.value = null;
+    reviewSkippedLines.value = [];
+    acceptedSkippedBackups.value = {};
     actionError.value = null;
   }
 
@@ -202,8 +211,11 @@ export const useGeneratorStore = defineStore('generator', () => {
     appendPlaylistItemCount.value = 0;
     activeDownloadBatchId.value = null;
     lastPublishedDownloadSignature.value = null;
+    lastPublished.value = null;
     existingPlaylistInfo.value = null;
     pendingConflictCheck.value = null;
+    reviewSkippedLines.value = [];
+    acceptedSkippedBackups.value = {};
     rawLines.value = '';
     resolvedRows.value = [];
     resolveSummary.value = null;
@@ -306,6 +318,10 @@ export const useGeneratorStore = defineStore('generator', () => {
       }
     }
     if (!chosen) return;
+    acceptedSkippedBackups.value = {
+      ...acceptedSkippedBackups.value,
+      [lineNumber]: JSON.parse(JSON.stringify(toRaw(row))) as ResolvedTrackRow,
+    };
     row.selected = chosen;
     const mergedAlts: TrackCandidate[] = [...row.alternatives, ...videoAlts].filter(
       (c, idx, arr) =>
@@ -318,6 +334,21 @@ export const useGeneratorStore = defineStore('generator', () => {
     row.skipReason = null;
     row.skipMessage = null;
     row.topRejected = null;
+  }
+
+  function undoAcceptSkippedRow(lineNumber: number) {
+    const idx = resolvedRows.value.findIndex((r) => r.lineNumber === lineNumber);
+    if (idx === -1) return;
+    const row = resolvedRows.value[idx];
+    const backup = acceptedSkippedBackups.value[lineNumber];
+    if (!backup) return;
+    if (row.selected && queuedVideoIdSet.value.has(row.selected.videoId)) {
+      return;
+    }
+    resolvedRows.value[idx] = backup;
+    const nextBackups = { ...acceptedSkippedBackups.value };
+    delete nextBackups[lineNumber];
+    acceptedSkippedBackups.value = nextBackups;
   }
 
   async function loadVideoAlternativesForRow(lineNumber: number) {
@@ -348,6 +379,12 @@ export const useGeneratorStore = defineStore('generator', () => {
 
   function removeResolvedRow(lineNumber: number) {
     resolvedRows.value = resolvedRows.value.filter((r) => r.lineNumber !== lineNumber);
+    reviewSkippedLines.value = reviewSkippedLines.value.filter((n) => n !== lineNumber);
+    if (lineNumber in acceptedSkippedBackups.value) {
+      const next = { ...acceptedSkippedBackups.value };
+      delete next[lineNumber];
+      acceptedSkippedBackups.value = next;
+    }
   }
 
   async function retrySingleLine(lineNumber: number, editedRawLine: string) {
@@ -372,6 +409,8 @@ export const useGeneratorStore = defineStore('generator', () => {
     publishResult.value = null;
     activeDownloadBatchId.value = null;
     lastPublishedDownloadSignature.value = null;
+    reviewSkippedLines.value = [];
+    acceptedSkippedBackups.value = {};
     resolvedRows.value = [];
     resolveSummary.value = null;
     resolving.value = true;
@@ -435,6 +474,9 @@ export const useGeneratorStore = defineStore('generator', () => {
       }
       pendingBatch.length = 0;
       resolvedRows.value = result.rows;
+      reviewSkippedLines.value = result.rows
+        .filter((r) => r.status === 'skipped')
+        .map((r) => r.lineNumber);
       resolveSummary.value = result.summary;
       resolveStatusMessage.value = `Matched ${result.summary.matchedCount} of ${result.summary.totalLines} lines.`;
       await playlistStore.refreshQuota();
@@ -547,6 +589,41 @@ export const useGeneratorStore = defineStore('generator', () => {
     }
   }
 
+  const playlistKey = computed(
+    () => `${effectivePlaylistTitle.value.trim().toLowerCase()}|${mode.value}`
+  );
+  const canSilentAppend = computed(
+    () => lastPublished.value !== null && lastPublished.value.key === playlistKey.value
+  );
+  const queuedVideoIdSet = computed(() =>
+    canSilentAppend.value && lastPublished.value
+      ? new Set(lastPublished.value.videoIds)
+      : new Set<string>()
+  );
+  const pendingAppendRows = computed(() =>
+    includedMatchedRows.value.filter((r) => !queuedVideoIdSet.value.has(r.selected!.videoId))
+  );
+  const queueAction = computed<'publish' | 'append' | 'none'>(() => {
+    if (!canSilentAppend.value) return 'publish';
+    return pendingAppendRows.value.length > 0 ? 'append' : 'none';
+  });
+
+  function toDownloadTrackInput(r: ResolvedTrackRow): DownloadTrackInput {
+    const isAtv = r.selected!.musicVideoType === 'MUSIC_VIDEO_TYPE_ATV';
+    return {
+      videoId: r.selected!.videoId,
+      title: isAtv
+        ? r.selected!.title
+        : buildNonAtvCleanTitle(r.title, r.selected!.title, r.artist),
+      artist: isAtv ? r.selected!.artists[0] ?? r.artist : r.artist || r.selected!.artists[0],
+      album: isAtv ? r.selected!.album : null,
+      durationSec: r.selected!.durationSec,
+      thumbnailUrl: r.selected!.thumbnailUrl,
+      category: getEffectiveRowCategory(r),
+      musicVideoType: r.selected!.musicVideoType,
+    };
+  }
+
   const currentDownloadSignature = computed(() => {
     const ids = includedMatchedRows.value
       .map((r) => `${r.selected!.videoId}@${getEffectiveRowCategory(r)}`)
@@ -582,12 +659,13 @@ export const useGeneratorStore = defineStore('generator', () => {
     playlistNameOverride?: string;
     appendModeOverride?: boolean;
     replaceExisting?: boolean;
+    rowsOverride?: ResolvedTrackRow[];
   }) {
     if (startingDownload.value) {
       return null;
     }
     const downloadStore = useDownloadStore();
-    const rows = includedMatchedRows.value;
+    const rows = options?.rowsOverride ?? includedMatchedRows.value;
     if (rows.length === 0) {
       actionError.value = 'No matched tracks are selected for download.';
       return null;
@@ -605,7 +683,7 @@ export const useGeneratorStore = defineStore('generator', () => {
             (b.status === 'preparingTools' || b.status === 'running')
         )
       : undefined;
-    if (existingActive && lastPublishedDownloadSignature.value === sig) {
+    if (!options?.rowsOverride && existingActive && lastPublishedDownloadSignature.value === sig) {
       pendingConflictCheck.value = null;
       return existingActive;
     }
@@ -621,24 +699,25 @@ export const useGeneratorStore = defineStore('generator', () => {
         replaceExisting: Boolean(options?.replaceExisting),
         ownerUsername: pluginUsername,
         defaultCategory: defaultCategory.value,
-        tracks: rows.map((r) => {
-          const isAtv = r.selected!.musicVideoType === 'MUSIC_VIDEO_TYPE_ATV';
-          return {
-            videoId: r.selected!.videoId,
-            title: isAtv
-              ? r.selected!.title
-              : buildNonAtvCleanTitle(r.title, r.selected!.title, r.artist),
-            artist: isAtv ? r.selected!.artists[0] ?? r.artist : r.artist || r.selected!.artists[0],
-            album: isAtv ? r.selected!.album : null,
-            durationSec: r.selected!.durationSec,
-            thumbnailUrl: r.selected!.thumbnailUrl,
-            category: getEffectiveRowCategory(r),
-            musicVideoType: r.selected!.musicVideoType,
-          };
-        }),
+        tracks: rows.map(toDownloadTrackInput),
       });
       activeDownloadBatchId.value = batch.id;
       lastPublishedDownloadSignature.value = sig;
+      const sentIds = rows.map((r) => r.selected!.videoId);
+      if (canSilentAppend.value && lastPublished.value) {
+        const merged = Array.from(new Set([...lastPublished.value.videoIds, ...sentIds]));
+        lastPublished.value = {
+          key: playlistKey.value,
+          batchId: batch.id,
+          videoIds: merged,
+        };
+      } else {
+        lastPublished.value = {
+          key: playlistKey.value,
+          batchId: batch.id,
+          videoIds: sentIds,
+        };
+      }
       void checkExistingPlaylist();
       return batch;
     } catch (e) {
@@ -649,7 +728,64 @@ export const useGeneratorStore = defineStore('generator', () => {
     }
   }
 
+  async function appendPendingToQueue() {
+    if (startingDownload.value) {
+      return null;
+    }
+    const rows = pendingAppendRows.value;
+    if (rows.length === 0) {
+      return null;
+    }
+    const downloadStore = useDownloadStore();
+    const published = lastPublished.value;
+    if (published && downloadStore.batches.some((b) => b.id === published.batchId)) {
+      pendingConflictCheck.value = null;
+      actionError.value = null;
+      startingDownload.value = true;
+      try {
+        const batch = await downloadStore.appendTracks(published.batchId, {
+          defaultCategory: defaultCategory.value,
+          tracks: rows.map(toDownloadTrackInput),
+        });
+        const sentIds = rows.map((r) => r.selected!.videoId);
+        const merged = Array.from(new Set([...published.videoIds, ...sentIds]));
+        lastPublished.value = {
+          key: playlistKey.value,
+          batchId: batch.id,
+          videoIds: merged,
+        };
+        activeDownloadBatchId.value = batch.id;
+        lastPublishedDownloadSignature.value = currentDownloadSignature.value;
+        void checkExistingPlaylist();
+        return batch;
+      } catch (e) {
+        actionError.value = e instanceof Error ? e.message : String(e);
+        return null;
+      } finally {
+        startingDownload.value = false;
+      }
+    }
+
+    return downloadResolvedNow({
+      rowsOverride: rows,
+      appendModeOverride: true,
+      replaceExisting: false,
+    });
+  }
+
   async function requestDownloadResolved() {
+    if (queueAction.value === 'append') {
+      return appendPendingToQueue();
+    }
+    if (queueAction.value === 'none') {
+      const downloadStore = useDownloadStore();
+      const batchId = lastPublished.value?.batchId ?? null;
+      if (batchId) {
+        activeDownloadBatchId.value = batchId;
+        return downloadStore.batches.find((b) => b.id === batchId) ?? null;
+      }
+      return null;
+    }
     if (startingDownload.value || includedMatchedRows.value.length === 0) {
       return downloadResolvedNow();
     }
@@ -684,9 +820,15 @@ export const useGeneratorStore = defineStore('generator', () => {
     activeDownloadBatchId,
     startingDownload,
     lastPublishedDownloadSignature,
+    lastPublished,
+    canSilentAppend,
+    queuedVideoIdSet,
+    pendingAppendRows,
+    queueAction,
     currentDownloadSignature,
     existingPlaylistInfo,
     pendingConflictCheck,
+    reviewSkippedLines,
     effectivePlaylistTitle,
     rawLines,
     verifyAutoGenerated,
@@ -720,6 +862,7 @@ export const useGeneratorStore = defineStore('generator', () => {
     setRowCategory,
     getEffectiveRowCategory,
     acceptSkippedRow,
+    undoAcceptSkippedRow,
     loadVideoAlternativesForRow,
     removeResolvedRow,
     retrySingleLine,
@@ -727,6 +870,7 @@ export const useGeneratorStore = defineStore('generator', () => {
     publishNow,
     checkExistingPlaylist,
     downloadResolvedNow,
+    appendPendingToQueue,
     requestDownloadResolved,
     publishAndDownloadNow,
   };
